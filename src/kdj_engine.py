@@ -3,8 +3,8 @@ import math
 import numpy as np
 import pandas as pd
 import numba as nb
-from typing import Dict, Tuple, List, Optional, Sequence
-from dataclasses import dataclass, asdict
+from typing import Any, Dict, Tuple, List, Optional, Sequence
+from dataclasses import dataclass
 
 # 基础与指标列定义常量
 DAILY_PERIODS = [1, 2, 4, 8, 16, 32, 64, 128]
@@ -14,6 +14,16 @@ MINUTE_PERIODS = [1, 2, 4, 8]  # 对应 slot 聚合步长: 1(15m), 2(30m), 4(60m
 MINUTE_PERIOD_NAMES = ['15m', '30m', '60m', '120m']
 
 METRIC_COLS_TEMPLATE = ['sk_{p}', 'sd_{p}', 'skxl_{p}', 'sdxl_{p}', 'mk_{p}', 'md_{p}', 'mkxl_{p}', 'mdxl_{p}']
+
+# 预编译各周期指标列名元组，避免高频热路径重复 format
+DAILY_METRIC_COLS = {
+    p: tuple(c.format(p=p) for c in METRIC_COLS_TEMPLATE)
+    for p in DAILY_PERIOD_NAMES
+}
+MINUTE_METRIC_COLS = {
+    p: tuple(c.format(p=p) for c in METRIC_COLS_TEMPLATE)
+    for p in MINUTE_PERIOD_NAMES
+}
 
 # 严格匹配 schema.py 的物理表列顺序定义
 DAILY_SNAPSHOT_COLUMNS = [
@@ -120,7 +130,7 @@ def restore_state_from_db(con, symbol: str) -> Dict[str, PeriodState]:
 
 
 def states_to_df(states: List[PeriodState], updated_at=None) -> pd.DataFrame:
-    """将 PeriodState 列表转换为 incremental_state DataFrame（显式指定 dtype 避免拼接时产生 FutureWarning）"""
+    """将 PeriodState 列表按列直构为 incremental_state DataFrame（显式 dtype，消除逐列 pd.to_numeric 开销）"""
     cols = [
         "symbol", "period", "last_closed_bucket_id", "closed_highs_adj", "closed_lows_adj",
         "sk_closed", "sd_closed", "mk_closed", "md_closed", "last_valid_rsv13", "last_valid_rsv104",
@@ -128,18 +138,41 @@ def states_to_df(states: List[PeriodState], updated_at=None) -> pd.DataFrame:
     ]
     if not states:
         return pd.DataFrame(columns=cols)
-    data = [st.to_db_row(updated_at=updated_at) for st in states]
-    df = pd.DataFrame(data, columns=cols)
-    # 显式指定数值列类型
-    df["last_closed_bucket_id"] = df["last_closed_bucket_id"].astype("int64")
-    df["bar_count"] = df["bar_count"].astype("int32")
-    for float_col in ["sk_closed", "sd_closed", "mk_closed", "md_closed", "last_valid_rsv13", "last_valid_rsv104", "high_adj", "low_adj"]:
-        df[float_col] = pd.to_numeric(df[float_col], errors="coerce").astype("float64")
-    return df
+    n = len(states)
+    return pd.DataFrame({
+        "symbol": [st.symbol for st in states],
+        "period": [st.period for st in states],
+        "last_closed_bucket_id": np.fromiter(
+            (int(st.last_closed_bucket_id) for st in states), dtype=np.int64, count=n
+        ),
+        "closed_highs_adj": [json.dumps(st.closed_highs_adj) for st in states],
+        "closed_lows_adj": [json.dumps(st.closed_lows_adj) for st in states],
+        "sk_closed": np.fromiter((float(st.sk_closed) for st in states), dtype=np.float64, count=n),
+        "sd_closed": np.fromiter((float(st.sd_closed) for st in states), dtype=np.float64, count=n),
+        "mk_closed": np.fromiter((float(st.mk_closed) for st in states), dtype=np.float64, count=n),
+        "md_closed": np.fromiter((float(st.md_closed) for st in states), dtype=np.float64, count=n),
+        "last_valid_rsv13": np.fromiter(
+            (float(st.last_valid_rsv13) for st in states), dtype=np.float64, count=n
+        ),
+        "last_valid_rsv104": np.fromiter(
+            (float(st.last_valid_rsv104) for st in states), dtype=np.float64, count=n
+        ),
+        "bar_count": np.fromiter((int(st.bar_count) for st in states), dtype=np.int32, count=n),
+        "high_adj": np.fromiter(
+            (np.nan if st.high_adj is None else float(st.high_adj) for st in states),
+            dtype=np.float64,
+            count=n,
+        ),
+        "low_adj": np.fromiter(
+            (np.nan if st.low_adj is None else float(st.low_adj) for st in states),
+            dtype=np.float64,
+            count=n,
+        ),
+        "updated_at": [updated_at] * n,
+    })
 
 
-
-@nb.njit
+@nb.njit(cache=True)
 def _compute_period_kdj_numba(
     high_adj: np.ndarray,
     low_adj: np.ndarray,
@@ -166,7 +199,7 @@ def _compute_period_kdj_numba(
 
     closed_highs = np.empty(104, dtype=np.float64)
     closed_lows = np.empty(104, dtype=np.float64)
-    
+
     n_init = len(init_closed_highs)
     start = max(0, n_init - 104)
     k_closed = 0
@@ -356,35 +389,61 @@ class MultiCycleKDJEngine:
         return out
 
     @staticmethod
-    def compute_daily_snapshot(
+    def compute_daily_columns(
         df_daily: pd.DataFrame,
         init_states: Optional[Dict[str, PeriodState]] = None,
         prev_volumes: Optional[Sequence[float]] = None,
         liutongguben: Optional[float] = None,
-    ) -> Tuple[pd.DataFrame, Dict[str, PeriodState]]:
+    ) -> Tuple[Dict[str, Any], Dict[str, PeriodState]]:
         """
-        计算日线全历史 8 个周期 (1d, 2d, 4d, 8d, 16d, 32d, 64d, 128d) 快照、turn10 与最新状态
+        计算日线 8 个周期 (1d..128d) 快照列字典与最新状态，避免逐列写入 DataFrame 引发 GIL 与碎片开销。
+        返回列字典严格按 DAILY_SNAPSHOT_COLUMNS 键序排列。
         """
         if df_daily.empty:
-            return pd.DataFrame(columns=DAILY_SNAPSHOT_COLUMNS), (init_states or {})
+            return {}, (init_states or {})
 
-        df = df_daily.copy()
-        if 'bar_seq' not in df.columns:
-            df['bar_seq'] = np.arange(len(df), dtype=np.int32)
+        n_rows = len(df_daily)
+        if 'bar_seq' in df_daily.columns:
+            bar_seqs = df_daily['bar_seq'].to_numpy(dtype=np.int32, copy=False)
+        else:
+            bar_seqs = np.arange(n_rows, dtype=np.int32)
 
-        volumes_arr = pd.to_numeric(df['volume'], errors='coerce').to_numpy(dtype=np.float64)
-        df['turn10'] = MultiCycleKDJEngine._compute_turn10_array(
+        vol_col = df_daily['volume']
+        if np.issubdtype(vol_col.dtype, np.number):
+            volumes_arr = vol_col.to_numpy(dtype=np.float64, copy=False)
+        else:
+            volumes_arr = pd.to_numeric(vol_col, errors='coerce').to_numpy(dtype=np.float64)
+
+        turn10_arr = MultiCycleKDJEngine._compute_turn10_array(
             volumes_arr, prev_volumes=prev_volumes, liutongguben=liutongguben
         )
 
-        # 确保复权列存在
-        adj_factor = df['adj_factor'].to_numpy(dtype=np.float64)
-        high_adj = df['high'].to_numpy(dtype=np.float64) * adj_factor
-        low_adj = df['low'].to_numpy(dtype=np.float64) * adj_factor
-        close_adj = df['close'].to_numpy(dtype=np.float64) * adj_factor
-        bar_seqs = df['bar_seq'].to_numpy(dtype=np.int32)
+        adj_factor = df_daily['adj_factor'].to_numpy(dtype=np.float64, copy=False)
+        open_arr = df_daily['open'].to_numpy(dtype=np.float64, copy=False)
+        high_arr = df_daily['high'].to_numpy(dtype=np.float64, copy=False)
+        low_arr = df_daily['low'].to_numpy(dtype=np.float64, copy=False)
+        close_arr = df_daily['close'].to_numpy(dtype=np.float64, copy=False)
+        amount_arr = df_daily['amount'].to_numpy(dtype=np.float64, copy=False)
 
-        symbol = df['symbol'].iloc[0] if len(df) > 0 else ""
+        high_adj = high_arr * adj_factor
+        low_adj = low_arr * adj_factor
+        close_adj = close_arr * adj_factor
+
+        symbol = df_daily['symbol'].iloc[0]
+        col_data: Dict[str, Any] = {
+            'symbol': df_daily['symbol'].to_numpy(copy=False),
+            'code': df_daily['code'].to_numpy(copy=False),
+            'trade_date': df_daily['trade_date'].to_numpy(copy=False),
+            'bar_seq': bar_seqs,
+            'open': open_arr,
+            'high': high_arr,
+            'low': low_arr,
+            'close': close_arr,
+            'volume': volumes_arr,
+            'amount': amount_arr,
+            'adj_factor': adj_factor,
+            'turn10': turn10_arr,
+        }
         out_states: Dict[str, PeriodState] = {}
 
         for n, p_name in zip(DAILY_PERIODS, DAILY_PERIOD_NAMES):
@@ -394,8 +453,8 @@ class MultiCycleKDJEngine:
             state = (init_states.get(p_name) if init_states and p_name in init_states
                      else PeriodState.initial(symbol, p_name))
 
-            init_highs = np.array(state.closed_highs_adj, dtype=np.float64)
-            init_lows = np.array(state.closed_lows_adj, dtype=np.float64)
+            init_highs = np.asarray(state.closed_highs_adj, dtype=np.float64)
+            init_lows = np.asarray(state.closed_lows_adj, dtype=np.float64)
             init_h = state.high_adj if state.high_adj is not None else 0.0
             init_l = state.low_adj if state.low_adj is not None else 0.0
 
@@ -409,11 +468,9 @@ class MultiCycleKDJEngine:
             )
 
             metrics_arr = res[0]
-            col_names = [c.format(p=p_name) for c in METRIC_COLS_TEMPLATE]
-            for c_idx, c_name in enumerate(col_names):
-                df[c_name] = metrics_arr[:, c_idx]
+            for c_idx, c_name in enumerate(DAILY_METRIC_COLS[p_name]):
+                col_data[c_name] = metrics_arr[:, c_idx]
 
-            # 保存最新状态
             out_states[p_name] = PeriodState(
                 symbol=symbol,
                 period=p_name,
@@ -431,9 +488,122 @@ class MultiCycleKDJEngine:
                 low_adj=res[11] if res[9] > 0 else None
             )
 
-        # 严格重排字段顺序，完全契合 schema 物理表定义，杜绝任何错位与冗余临时列
-        df = df[DAILY_SNAPSHOT_COLUMNS].copy()
-        return df, out_states
+        return col_data, out_states
+
+    @staticmethod
+    def compute_daily_snapshot(
+        df_daily: pd.DataFrame,
+        init_states: Optional[Dict[str, PeriodState]] = None,
+        prev_volumes: Optional[Sequence[float]] = None,
+        liutongguben: Optional[float] = None,
+    ) -> Tuple[pd.DataFrame, Dict[str, PeriodState]]:
+        """
+        计算日线全历史 8 个周期 (1d, 2d, 4d, 8d, 16d, 32d, 64d, 128d) 快照、turn10 与最新状态
+        """
+        if df_daily.empty:
+            return pd.DataFrame(columns=DAILY_SNAPSHOT_COLUMNS), (init_states or {})
+
+        col_data, out_states = MultiCycleKDJEngine.compute_daily_columns(
+            df_daily,
+            init_states=init_states,
+            prev_volumes=prev_volumes,
+            liutongguben=liutongguben,
+        )
+        return pd.DataFrame(col_data), out_states
+
+    @staticmethod
+    def compute_minute_columns(
+        df_minute: pd.DataFrame,
+        cutoff_date: Optional[str] = '2024-10-01',
+        init_states: Optional[Dict[str, PeriodState]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, PeriodState]]:
+        """
+        计算分钟线 4 个周期 (15m, 30m, 60m, 120m) 快照列字典与最新状态。
+        返回列字典严格按 MINUTE_SNAPSHOT_COLUMNS 键序排列。
+        """
+        if df_minute.empty:
+            return {}, (init_states or {})
+
+        adj_factor = df_minute['adj_factor'].to_numpy(dtype=np.float64, copy=False)
+        open_arr = df_minute['open'].to_numpy(dtype=np.float64, copy=False)
+        high_arr = df_minute['high'].to_numpy(dtype=np.float64, copy=False)
+        low_arr = df_minute['low'].to_numpy(dtype=np.float64, copy=False)
+        close_arr = df_minute['close'].to_numpy(dtype=np.float64, copy=False)
+        volume_arr = df_minute['volume'].to_numpy(dtype=np.float64, copy=False)
+        amount_arr = df_minute['amount'].to_numpy(dtype=np.float64, copy=False)
+        slot_seqs = df_minute['slot_seq'].to_numpy(dtype=np.int32, copy=False)
+
+        high_adj = high_arr * adj_factor
+        low_adj = low_arr * adj_factor
+        close_adj = close_arr * adj_factor
+
+        symbol = df_minute['symbol'].iloc[0]
+        col_data: Dict[str, Any] = {
+            'symbol': df_minute['symbol'].to_numpy(copy=False),
+            'code': df_minute['code'].to_numpy(copy=False),
+            'trading_date': df_minute['trading_date'].to_numpy(copy=False),
+            'bar_end': df_minute['bar_end'].to_numpy(copy=False),
+            'slot_seq': slot_seqs,
+            'open': open_arr,
+            'high': high_arr,
+            'low': low_arr,
+            'close': close_arr,
+            'volume': volume_arr,
+            'amount': amount_arr,
+            'adj_factor': adj_factor,
+        }
+        out_states: Dict[str, PeriodState] = {}
+
+        for n, p_name in zip(MINUTE_PERIODS, MINUTE_PERIOD_NAMES):
+            # 分钟线桶闭合标志: 15m(每1slot), 30m(slot%2==0), 60m(slot%4==0), 120m(slot%8==0)
+            is_closed = (slot_seqs % n == 0)
+
+            state = (init_states.get(p_name) if init_states and p_name in init_states
+                     else PeriodState.initial(symbol, p_name))
+
+            init_highs = np.asarray(state.closed_highs_adj, dtype=np.float64)
+            init_lows = np.asarray(state.closed_lows_adj, dtype=np.float64)
+            init_h = state.high_adj if state.high_adj is not None else 0.0
+            init_l = state.low_adj if state.low_adj is not None else 0.0
+
+            res = _compute_period_kdj_numba(
+                high_adj, low_adj, close_adj, is_closed,
+                init_highs, init_lows,
+                state.sk_closed, state.sd_closed, state.mk_closed, state.md_closed,
+                state.last_valid_rsv13, state.last_valid_rsv104,
+                state.bar_count, init_h, init_l,
+                state.last_closed_bucket_id
+            )
+
+            metrics_arr = res[0]
+            for c_idx, c_name in enumerate(MINUTE_METRIC_COLS[p_name]):
+                col_data[c_name] = metrics_arr[:, c_idx]
+
+            out_states[p_name] = PeriodState(
+                symbol=symbol,
+                period=p_name,
+                last_closed_bucket_id=res[12],
+                closed_highs_adj=res[1].tolist(),
+                closed_lows_adj=res[2].tolist(),
+                sk_closed=res[3],
+                sd_closed=res[4],
+                mk_closed=res[5],
+                md_closed=res[6],
+                last_valid_rsv13=res[7],
+                last_valid_rsv104=res[8],
+                bar_count=res[9],
+                high_adj=res[10] if res[9] > 0 else None,
+                low_adj=res[11] if res[9] > 0 else None
+            )
+
+        # 截取 >= cutoff_date 的行返回
+        if cutoff_date:
+            cutoff_ts = pd.to_datetime(cutoff_date)
+            mask = np.asarray(pd.to_datetime(col_data['trading_date']) >= cutoff_ts, dtype=bool)
+            if not mask.all():
+                col_data = {k: v[mask] for k, v in col_data.items()}
+
+        return col_data, out_states
 
     @staticmethod
     def compute_minute_snapshot(
@@ -448,63 +618,7 @@ class MultiCycleKDJEngine:
         if df_minute.empty:
             return pd.DataFrame(columns=MINUTE_SNAPSHOT_COLUMNS), (init_states or {})
 
-        df = df_minute.copy()
-        adj_factor = df['adj_factor'].to_numpy(dtype=np.float64)
-        high_adj = df['high'].to_numpy(dtype=np.float64) * adj_factor
-        low_adj = df['low'].to_numpy(dtype=np.float64) * adj_factor
-        close_adj = df['close'].to_numpy(dtype=np.float64) * adj_factor
-        slot_seqs = df['slot_seq'].to_numpy(dtype=np.int32)
-
-        symbol = df['symbol'].iloc[0] if len(df) > 0 else ""
-        out_states: Dict[str, PeriodState] = {}
-
-        for n, p_name in zip(MINUTE_PERIODS, MINUTE_PERIOD_NAMES):
-            # 分钟线桶闭合标志: 15m(每1slot), 30m(slot%2==0), 60m(slot%4==0), 120m(slot%8==0)
-            is_closed = (slot_seqs % n == 0)
-
-            state = (init_states.get(p_name) if init_states and p_name in init_states
-                     else PeriodState.initial(symbol, p_name))
-
-            init_highs = np.array(state.closed_highs_adj, dtype=np.float64)
-            init_lows = np.array(state.closed_lows_adj, dtype=np.float64)
-            init_h = state.high_adj if state.high_adj is not None else 0.0
-            init_l = state.low_adj if state.low_adj is not None else 0.0
-
-            res = _compute_period_kdj_numba(
-                high_adj, low_adj, close_adj, is_closed,
-                init_highs, init_lows,
-                state.sk_closed, state.sd_closed, state.mk_closed, state.md_closed,
-                state.last_valid_rsv13, state.last_valid_rsv104,
-                state.bar_count, init_h, init_l,
-                state.last_closed_bucket_id
-            )
-
-            metrics_arr = res[0]
-            col_names = [c.format(p=p_name) for c in METRIC_COLS_TEMPLATE]
-            for c_idx, c_name in enumerate(col_names):
-                df[c_name] = metrics_arr[:, c_idx]
-
-            out_states[p_name] = PeriodState(
-                symbol=symbol,
-                period=p_name,
-                last_closed_bucket_id=res[12],
-                closed_highs_adj=res[1].tolist(),
-                closed_lows_adj=res[2].tolist(),
-                sk_closed=res[3],
-                sd_closed=res[4],
-                mk_closed=res[5],
-                md_closed=res[6],
-                last_valid_rsv13=res[7],
-                last_valid_rsv104=res[8],
-                bar_count=res[9],
-                high_adj=res[10] if res[9] > 0 else None,
-                low_adj=res[11] if res[9] > 0 else None
-            )
-
-        # 截取 >= cutoff_date 的行返回，并严格按 schema 物理表定义重排字段
-        if cutoff_date:
-            cutoff_ts = pd.to_datetime(cutoff_date)
-            df = df[pd.to_datetime(df['trading_date']) >= cutoff_ts].copy()
-
-        df = df[MINUTE_SNAPSHOT_COLUMNS].copy()
-        return df, out_states
+        col_data, out_states = MultiCycleKDJEngine.compute_minute_columns(
+            df_minute, cutoff_date=cutoff_date, init_states=init_states
+        )
+        return pd.DataFrame(col_data), out_states

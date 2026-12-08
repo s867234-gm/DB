@@ -3,9 +3,9 @@
 src/fetcher.py —— 通达信 (TDX) 高可用行情与除权数据采集器
 
 功能：
-1. 内置实测可用的券商自建主站列表，支持自动验活与故障切换。
+1. 内置实测可用的券商自建主站列表，支持自动验活、慢尾节点剔除与故障切换。
 2. 判定最新完整收盘交易日（默认仅更新已走完 15:00 的交易日）。
-3. 支持个股、宽基指数、通达信行业指数（880xxx）的日线与 15 分钟线拉取。
+3. 支持个股、宽基指数、通达信行业指数（880xxx）的日线、15 分钟线与批量行情快照拉取。
 4. 严格对齐 15 分钟线槽位（1 ~ 16）与标准时间戳（09:45:00 ~ 15:00:00）。
 5. 采集除权除息信息并计算等比前复权因子推进。
 """
@@ -70,6 +70,23 @@ STANDARD_15M_SLOTS: List[Tuple[int, str]] = [
     (16, "15:00:00"),
 ]
 TIME_TO_SLOT: Dict[str, int] = {t: s for s, t in STANDARD_15M_SLOTS}
+
+# 预编译 HH:MM 与 HH:MM:SS -> (slot, hour, minute, second) 查表，彻底消除热路径 strptime
+TIME_TO_SLOT_HMS: Dict[str, Tuple[int, int, int, int]] = {}
+for _slot, _t_str in STANDARD_15M_SLOTS:
+    _hms = (_slot, int(_t_str[0:2]), int(_t_str[3:5]), int(_t_str[6:8]))
+    TIME_TO_SLOT_HMS[_t_str] = _hms
+    TIME_TO_SLOT_HMS[_t_str[:5]] = _hms
+# 容错：通达信部分行情站将上午收盘 11:30:00 标记为 13:00:00，统一归入 Slot 8 (11:30:00)
+TIME_TO_SLOT_HMS["13:00"] = (8, 11, 30, 0)
+TIME_TO_SLOT_HMS["13:00:00"] = (8, 11, 30, 0)
+
+
+def _fast_parse_date(d_str: str) -> datetime.date:
+    """快速解析 YYYY-MM-DD 日期字符串，规避高频 datetime.strptime 争抢 GIL"""
+    if len(d_str) >= 10 and d_str[4] == "-" and d_str[7] == "-":
+        return datetime.date(int(d_str[0:4]), int(d_str[5:7]), int(d_str[8:10]))
+    return datetime.datetime.strptime(d_str[:10], "%Y-%m-%d").date()
 
 
 def parse_symbol(symbol: str) -> Tuple[int, str, bool]:
@@ -164,11 +181,14 @@ class TdxConnectionPool:
     def probe_and_filter_servers(
         self,
         timeout: float = 1.2,
-        max_active: int = 10,
+        max_active: int = 8,
         max_per_subnet: int = 2,
+        min_active: int = 6,
+        max_latency_ratio: float = 2.0,
+        min_latency_cutoff_ms: float = 280.0,
     ) -> Dict:
-        """并发预检全部候选节点：验证连通性、日线、双市场 15 分钟线与除权接口，
-        临时屏蔽异常节点，并按 /24 子网配额与延时升序优选前 max_active 台主站。
+        """并发预检全部候选节点：验证连通性、日线、双市场 15 分钟线、除权、财务与行情快照接口，
+        临时屏蔽异常与慢尾节点，并按 /24 子网配额与延时升序优选前 max_active 台主站（保底 min_active 台）。
         """
         t_start = time.perf_counter()
         candidates = list(self._all_servers)
@@ -228,6 +248,15 @@ class TdxConnectionPool:
                             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
                             "reason": "finance_invalid",
                         }
+                if hasattr(api, "get_security_quotes"):
+                    quotes = api.get_security_quotes([(0, "000001")])
+                    if not quotes or not isinstance(quotes, list):
+                        return {
+                            "server": server,
+                            "ok": False,
+                            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                            "reason": "quotes_empty",
+                        }
                 return {
                     "server": server,
                     "ok": True,
@@ -261,20 +290,40 @@ class TdxConnectionPool:
             selected = []
             new_servers = list(self._all_servers)
         else:
+            is_test_pool = all(self._is_test_ip(srv[0]) for srv in candidates)
+            limit_n = max_active if (max_active and max_active > 0) else len(healthy)
+            effective_min = min(min_active, limit_n) if (min_active and min_active > 0) else 0
+
+            # 生产节点按延时动态截断慢尾节点，避免高延时边缘节点拖垮全市场并发吞吐
+            if not is_test_pool and max_latency_ratio and max_latency_ratio > 0:
+                fastest_ms = healthy[0]["latency_ms"]
+                cutoff_ms = max(fastest_ms * max_latency_ratio, float(min_latency_cutoff_ms or 0.0))
+                primary_pool = [r for r in healthy if r["latency_ms"] <= cutoff_ms]
+            else:
+                primary_pool = healthy
+
             apply_subnet_cap = (
                 bool(max_per_subnet and max_per_subnet > 0)
                 and len(candidates) > 6
-                and not all(self._is_test_ip(srv[0]) for srv in candidates)
+                and not is_test_pool
             )
             if not apply_subnet_cap:
-                selected = healthy[:max_active] if (max_active and max_active > 0) else healthy
+                selected = list(primary_pool[:limit_n])
+                if len(selected) < effective_min:
+                    selected_servers = {r["server"] for r in selected}
+                    for r in healthy:
+                        if len(selected) >= effective_min:
+                            break
+                        if r["server"] not in selected_servers:
+                            selected.append(r)
+                            selected_servers.add(r["server"])
             else:
                 selected = []
                 selected_servers = set()
                 subnet_counts: Dict[str, int] = {}
-                limit_n = max_active if (max_active and max_active > 0) else len(healthy)
-                # 第一轮：同 /24 子网最多入选 max_per_subnet 台，保证网段多样性防限流
-                for r in healthy:
+
+                # 第一轮：从快节点池按 /24 子网配额优选，兼顾低延时与网段多样性防限流
+                for r in primary_pool:
                     if len(selected) >= limit_n:
                         break
                     sub = self._subnet24(r["server"][0])
@@ -282,14 +331,38 @@ class TdxConnectionPool:
                         selected.append(r)
                         selected_servers.add(r["server"])
                         subnet_counts[sub] = subnet_counts.get(sub, 0) + 1
-                # 第二轮：若不同子网节点不足 max_active，则按延时升序从剩余健康节点补齐
+
+                # 第二轮：快节点池内若仍未满 limit_n，按延时升序放宽子网补齐
                 if len(selected) < limit_n:
-                    for r in healthy:
+                    for r in primary_pool:
                         if len(selected) >= limit_n:
                             break
                         if r["server"] not in selected_servers:
                             selected.append(r)
                             selected_servers.add(r["server"])
+                            sub = self._subnet24(r["server"][0])
+                            subnet_counts[sub] = subnet_counts.get(sub, 0) + 1
+
+                # 第三轮：若快节点不足 effective_min 保底数，从剩余健康节点按子网配额与延时补齐至 effective_min
+                if len(selected) < effective_min:
+                    for r in healthy:
+                        if len(selected) >= effective_min:
+                            break
+                        if r["server"] in selected_servers:
+                            continue
+                        sub = self._subnet24(r["server"][0])
+                        if subnet_counts.get(sub, 0) < max_per_subnet:
+                            selected.append(r)
+                            selected_servers.add(r["server"])
+                            subnet_counts[sub] = subnet_counts.get(sub, 0) + 1
+                if len(selected) < effective_min:
+                    for r in healthy:
+                        if len(selected) >= effective_min:
+                            break
+                        if r["server"] not in selected_servers:
+                            selected.append(r)
+                            selected_servers.add(r["server"])
+
             new_servers = [r["server"] for r in selected]
 
         with self._rr_lock:
@@ -409,14 +482,20 @@ class TdxFetcher:
     def refresh_server_pool(
         self,
         timeout: float = 1.2,
-        max_active: int = 10,
+        max_active: int = 8,
         max_per_subnet: int = 2,
+        min_active: int = 6,
+        max_latency_ratio: float = 2.0,
+        min_latency_cutoff_ms: float = 280.0,
     ) -> Dict:
-        """并发预检通达信节点池，临时屏蔽异常节点并按 /24 子网配额与延时择优排序"""
+        """并发预检通达信节点池，临时屏蔽异常与慢尾节点并按 /24 子网配额与延时择优排序"""
         return self.pool.probe_and_filter_servers(
             timeout=timeout,
             max_active=max_active,
             max_per_subnet=max_per_subnet,
+            min_active=min_active,
+            max_latency_ratio=max_latency_ratio,
+            min_latency_cutoff_ms=min_latency_cutoff_ms,
         )
 
     def get_latest_market_dates(
@@ -441,7 +520,7 @@ class TdxFetcher:
             raise RuntimeError("无法获取上证指数行情以确认市场状态")
 
         latest_day_str = idx_daily[-1]["datetime"][:10]
-        latest_day = datetime.datetime.strptime(latest_day_str, "%Y-%m-%d").date()
+        latest_day = _fast_parse_date(latest_day_str)
 
         # 检查最新交易日是否已完整收盘（15分钟线最后一条达到 15:00 且当前北京时间已走完 15:30:10 盘后固定价格交易收盘缓冲）
         is_closed = False
@@ -459,7 +538,7 @@ class TdxFetcher:
         prev_day = None
         if len(idx_daily) >= 2:
             prev_day_str = idx_daily[-2]["datetime"][:10]
-            prev_day = datetime.datetime.strptime(prev_day_str, "%Y-%m-%d").date()
+            prev_day = _fast_parse_date(prev_day_str)
         else:
             prev_day = latest_day
 
@@ -501,7 +580,7 @@ class TdxFetcher:
                 t_rpc = time.perf_counter()
                 res = rpc_fn(api)
                 rpc_elapsed = time.perf_counter() - t_rpc
-                is_slow = rpc_elapsed > 1.8
+                is_slow = rpc_elapsed > 1.0
                 if is_slow and hasattr(self.pool, "record_server_error"):
                     self.pool.record_server_error(curr_server, f"{tag}_slow:{rpc_elapsed:.2f}s")
                 is_invalid = (res is None) or (require_dict and not isinstance(res, dict))
@@ -594,6 +673,81 @@ class TdxFetcher:
             require_dict=True,
             default_on_fail=None,
         )
+
+    def fetch_quotes_last_close(
+        self,
+        symbols: List[str],
+        chunk_size: int = 80,
+        max_workers: int = 8,
+    ) -> Dict[str, float]:
+        """批量拉取个股交易所行情快照中的昨收参考价 (last_close)，用于高速预筛当日除权标的。
+        单次 RPC 最多查询 80 只，失败分片静默跳过（调用方对缺失标的自动回退拉取 xdxr）。
+        """
+        if not symbols:
+            return {}
+
+        req_pairs: List[Tuple[int, str]] = []
+        key_to_sym: Dict[Tuple[int, str], str] = {}
+        for sym in symbols:
+            market, code, is_idx = parse_symbol(sym)
+            if is_idx or not is_stock_symbol(sym):
+                continue
+            key = (market, code)
+            if key not in key_to_sym:
+                key_to_sym[key] = sym
+                req_pairs.append(key)
+
+        if not req_pairs:
+            return {}
+
+        step = max(1, min(int(chunk_size), 80))
+        chunks = [req_pairs[i : i + step] for i in range(0, len(req_pairs), step)]
+
+        def _fetch_chunk(chunk: List[Tuple[int, str]]) -> Dict[str, float]:
+            rows = self._call_with_retry(
+                f"quotes[{len(chunk)}]",
+                "quotes",
+                "批量拉取行情快照",
+                lambda api: (
+                    api.get_security_quotes(chunk)
+                    if hasattr(api, "get_security_quotes")
+                    else []
+                ),
+                penalize_none=True,
+                default_on_fail=[],
+            )
+            out: Dict[str, float] = {}
+            if not rows:
+                return out
+            for q in rows:
+                if not isinstance(q, dict):
+                    continue
+                try:
+                    m = int(q.get("market"))
+                    c = str(q.get("code") or "").strip()
+                    lc = float(q.get("last_close"))
+                except (TypeError, ValueError):
+                    continue
+                sym = key_to_sym.get((m, c))
+                if sym is not None and math.isfinite(lc) and lc > 0.0:
+                    out[sym] = lc
+            return out
+
+        result: Dict[str, float] = {}
+        if len(chunks) == 1 or max_workers <= 1:
+            for ch in chunks:
+                result.update(_fetch_chunk(ch))
+        else:
+            workers = min(max_workers, len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(_fetch_chunk, ch) for ch in chunks]
+                for fut in as_completed(futures):
+                    try:
+                        result.update(fut.result())
+                    except Exception as e:
+                        logger.warning(f"批量拉取行情快照分片异常: {e}")
+
+        return result
 
 
 def extract_liutongguben(info: Optional[Dict]) -> Optional[float]:
@@ -697,7 +851,7 @@ def parse_daily_bars_to_df(
     records = []
     for b in raw_bars:
         dt_str = b["datetime"][:10]
-        t_date = datetime.datetime.strptime(dt_str, "%Y-%m-%d").date()
+        t_date = _fast_parse_date(dt_str)
         if min_trade_date is not None and t_date <= min_trade_date:
             continue
         ohlc = _parse_valid_ohlc(symbol, b, dt_str)
@@ -721,7 +875,10 @@ def parse_daily_bars_to_df(
         return pd.DataFrame()
 
     df = pd.DataFrame(records)
-    df = df.sort_values("trade_date").drop_duplicates(subset=["trade_date"], keep="last").reset_index(drop=True)
+    if len(records) > 1:
+        df = df.sort_values("trade_date").drop_duplicates(
+            subset=["trade_date"], keep="last"
+        ).reset_index(drop=True)
     return df
 
 
@@ -738,6 +895,8 @@ def parse_minute_bars_to_df(
         return pd.DataFrame()
 
     vol_divider = 100.0 if is_stock_symbol(symbol) else 1.0
+    # 提前计算盘中未走完 K 线拦截阈值（预留 10 秒安全缓冲），避免热路径额外 DataFrame 切片
+    cutoff_time = get_cn_now() - timedelta(seconds=10)
 
     records = []
     for b in raw_bars:
@@ -746,20 +905,13 @@ def parse_minute_bars_to_df(
         if len(parts) != 2:
             continue
         d_str, t_str = parts[0], parts[1]
-        t_date = datetime.datetime.strptime(d_str, "%Y-%m-%d").date()
 
-        # 对齐时间字符串为 HH:MM:00
-        if len(t_str) == 5:
-            t_str = t_str + ":00"
+        slot_hms = TIME_TO_SLOT_HMS.get(t_str)
+        if slot_hms is None:
+            continue
+        slot, hh, mm, ss = slot_hms
 
-        slot = TIME_TO_SLOT.get(t_str)
-        if slot is None:
-            # 容错：通达信部分行情站将上午收盘 11:30:00 的 15 分钟线标记为 13:00:00，归入 Slot 8
-            if t_str == "13:00:00":
-                t_str = "11:30:00"
-                slot = 8
-            else:
-                continue
+        t_date = _fast_parse_date(d_str)
 
         # 过滤已入库的 slot
         if min_trade_date is not None:
@@ -768,7 +920,9 @@ def parse_minute_bars_to_df(
             if t_date == min_trade_date and min_slot_seq is not None and slot <= min_slot_seq:
                 continue
 
-        bar_end_dt = datetime.datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M:%S")
+        bar_end_dt = datetime.datetime(t_date.year, t_date.month, t_date.day, hh, mm, ss)
+        if bar_end_dt > cutoff_time:
+            continue
 
         ohlc = _parse_valid_ohlc(symbol, b, dt_str)
         if ohlc is None:
@@ -794,11 +948,10 @@ def parse_minute_bars_to_df(
 
     df = pd.DataFrame(records)
     # 严格按 trading_date, slot_seq 排序并去重（防止个别主站同时返回 11:30 与 13:00 导致 Slot 8 重复）
-    df = df.sort_values(["trading_date", "slot_seq"]).drop_duplicates(subset=["trading_date", "slot_seq"], keep="last").reset_index(drop=True)
-
-    # 自动剔除盘中当前正在跳动、尚未收完的当根 15m K 线（预留 10 秒安全缓冲）
-    cutoff_time = get_cn_now() - timedelta(seconds=10)
-    df = df[df["bar_end"] <= cutoff_time].reset_index(drop=True)
+    if len(records) > 1:
+        df = df.sort_values(["trading_date", "slot_seq"]).drop_duplicates(
+            subset=["trading_date", "slot_seq"], keep="last"
+        ).reset_index(drop=True)
     return df
 
 
