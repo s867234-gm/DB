@@ -157,13 +157,13 @@ def install_tasks():
             TASK_INTRADAY,
             "A_DB 盘中交易时段每根 15m K 线完结自动增量更新 (周一至周五 09:46~11:31, 13:16~15:01 共 16 次)",
             INTRADAY_TIMES,
-            "--allow-intraday --workers 24 --batch-size 500",
+            "--allow-intraday --workers 32 --batch-size 500",
         ),
         (
             TASK_POST_MARKET,
             "A_DB 盘后 15:32 完整日线与分钟线增量归档更新 (周一至周五 15:32)",
             [POST_MARKET_TIME],
-            "--workers 24 --batch-size 500",
+            "--workers 32 --batch-size 500",
         ),
     ]
 

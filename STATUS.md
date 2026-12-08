@@ -1,4 +1,4 @@
 # Project Status
-- **当前进度**：已完成盘后更新提速方案 B 的 Batch 1（`src/kdj_engine.py` 与 `src/fetcher.py` 底层加速），全量单元测试全部通过。主要改动包括 Numba `cache=True` 磁盘缓存、新增 `compute_daily_columns`/`compute_minute_columns` 消除逐列写入 DataFrame、`states_to_df` 按列直构、`parse_*_bars_to_df` 替换 `strptime`、TDX 节点池按延时剔除慢尾节点并将慢响应熔断阈值收紧至 1.0s，以及新增 `fetch_quotes_last_close` 批量行情接口。
-- **已排除方案/踩坑点**：节点池延时截断需避开测试 IP 且保留 `min_active=6` 与 `min_latency_cutoff_ms=280.0` 下限，防止误杀常规子网优选节点及破坏既有单测；Windows `cmd.exe` 解析含中文及 `chcp 65001` 的 UTF-8 批处理脚本会产生字节偏移截断，`pack_code.bat` 保持纯 ASCII 英文输出。
-- **下一步计划**：执行方案 B 的 Batch 2（改造 `src/updater.py`、`scripts/run_daily_update.py`、`scripts/manage_tasks.py` 并新增 `tests/test_speed_opt.py`），落地 `finance` 按需刷新、`quotes` 预筛 `xdxr`（周五全量兜底）、`minute_offset` 收紧、单连接读库与批量写库列拼接优化。
+- **当前进度**：已完成盘后更新提速方案 B 的全部落地（Batch 1 + Batch 2，全量单元测试通过）。核心优化包括：Numba `cache=True` 磁盘缓存、列字典直出与主线程一次性 `np.concatenate` 批量写库（消除 1.6 万次小表 `pd.concat`）、字符串切片替换高频 `strptime`、TDX 节点池按延时剔除慢尾节点与 `1.0s` 熔断、工作日动态收敛 `daily_offset`/`minute_offset`、单只读 DuckDB 连接复用、周一~周四 `quotes` 批量预筛 `xdxr` + `finance` 按需刷新（周五全量兜底校验），以及默认并发提升至 32 线程。
+- **已排除方案/踩坑点**：`_SymbolResult` 惰性构造 `daily_snap`/`minute_snap`/`state_df` 保持与历史调用及单测 100% 兼容；`quotes` 预筛严格校验真实 `dict` 返回值并避开周五/盘中失败/停牌跨日（>4 天），杜绝除权漏检与测试 mock 干扰。
+- **下一步计划**：重跑 `enable_auto_update.bat` 刷新 Windows 计划任务为 `--workers 32`，并于下一交易日 15:32 实测对比盘后更新日志耗时。

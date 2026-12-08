@@ -3,21 +3,21 @@
 src/updater.py —— 幂等增量更新引擎
 
 功能：
-1. 自动比对 A_DB.duckdb 与通达信最新行情，识别待更新标的。
-2. 还原 incremental_state，无缝衔接历史 Numba KDJ 规则 A 状态。
-3. 严格连续编号 bar_seq，并计算递推 adj_factor。
-4. 使用 DuckDB 按列名 (BY NAME) 写入，原子事务提交。
-5. 严格保证幂等性：二次运行零重复、零污染。
+1. 自动比对 A_DB.duckdb 与通达信最新行情，识别待更新标的（单只读连接复用）。
+2. 周一~周四使用批量行情快照预筛除权，按需刷新流通股本，周五全量兜底校准。
+3. 还原 incremental_state，无缝衔接历史 Numba KDJ 规则 A 状态。
+4. 严格连续编号 bar_seq，并计算递推 adj_factor。
+5. 主线程一次性列数组拼接后按列名 (BY NAME) 原子事务提交，严格保证幂等性。
 """
 
 import datetime
 import gc
 import logging
-import os
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 import numpy as np
@@ -58,8 +58,96 @@ def to_date(val) -> Optional[datetime.date]:
     if isinstance(val, datetime.date):
         return val
     if isinstance(val, str):
+        if len(val) >= 10 and val[4] == "-" and val[7] == "-":
+            return datetime.date(int(val[0:4]), int(val[5:7]), int(val[8:10]))
         return datetime.datetime.strptime(val[:10], "%Y-%m-%d").date()
     return None
+
+
+def _count_weekdays_between(
+    start_date: Optional[datetime.date],
+    end_date: Optional[datetime.date],
+    default_days: int = 10,
+) -> int:
+    """统计 (start_date, end_date] 区间内的工作日（周一~周五）数量，用于精准收敛拉取窗口。"""
+    if start_date is None or end_date is None:
+        return default_days
+    delta_days = (end_date - start_date).days
+    if delta_days <= 0:
+        return 1
+    full_weeks, rem = divmod(delta_days, 7)
+    weekdays = full_weeks * 5
+    start_wd = start_date.weekday()
+    for offset in range(1, rem + 1):
+        if (start_wd + offset) % 7 < 5:
+            weekdays += 1
+    return max(weekdays, 1)
+
+
+def _has_share_change_in_window(
+    events: Optional[List[Dict]],
+    start_date_exclusive: Optional[datetime.date],
+    end_date_inclusive: datetime.date,
+) -> bool:
+    """判断除权/股本变动事件列表中，在 (start_date_exclusive, end_date_inclusive] 区间是否存在股本变动。"""
+    if not events:
+        return False
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        try:
+            ev_d = datetime.date(int(ev["year"]), int(ev["month"]), int(ev["day"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (start_date_exclusive is None or ev_d > start_date_exclusive) and ev_d <= end_date_inclusive:
+            if ev.get("category") != 1:
+                return True
+            for field in ("panhouliutong", "houliutong"):
+                raw_val = ev.get(field)
+                if raw_val is None:
+                    continue
+                try:
+                    if float(raw_val) > 0.0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
+
+
+class _SymbolResult(dict):
+    """轻量单标的结果容器：热路径直传列字典与 PeriodState 列表，外部访问 DataFrame 键时按需惰性构造。"""
+
+    def __getitem__(self, key):
+        if key == "daily_snap" and not dict.__contains__(self, key):
+            cols = dict.get(self, "daily_cols")
+            val = pd.DataFrame(cols) if cols else pd.DataFrame()
+            dict.__setitem__(self, key, val)
+            return val
+        if key == "minute_snap" and not dict.__contains__(self, key):
+            cols = dict.get(self, "minute_cols")
+            val = pd.DataFrame(cols) if cols else pd.DataFrame()
+            dict.__setitem__(self, key, val)
+            return val
+        if key == "state_df" and not dict.__contains__(self, key):
+            states = dict.get(self, "states_list") or []
+            ts = dict.get(self, "state_updated_at")
+            val = states_to_df(states, updated_at=ts) if states else pd.DataFrame()
+            dict.__setitem__(self, key, val)
+            return val
+        return dict.__getitem__(self, key)
+
+
+def _concat_col_dicts(col_dicts: List[Dict[str, Any]], columns: List[str]) -> pd.DataFrame:
+    """将多个单标的列字典按列一次性 np.concatenate 拼接为大 DataFrame，消除数千次小表 pd.concat。"""
+    if not col_dicts:
+        return pd.DataFrame()
+    if len(col_dicts) == 1:
+        return pd.DataFrame(col_dicts[0])
+    merged = {
+        col: np.concatenate([np.asarray(d[col]) for d in col_dicts])
+        for col in columns
+    }
+    return pd.DataFrame(merged)
 
 
 class DailyUpdater:
@@ -96,9 +184,13 @@ class DailyUpdater:
         target_date: datetime.date,
         allow_intraday: bool = False,
         daily_target_date: Optional[datetime.date] = None,
+        con: Optional[duckdb.DuckDBPyConnection] = None,
     ) -> List[Dict]:
-        """查询数据库，分析每只标的当前进度，生成更新计划列表。"""
-        con = duckdb.connect(self.db_path, read_only=True)
+        """查询数据库，分析每只标的当前进度，生成更新计划列表（支持复用外部只读连接）。"""
+        own_con = con is None
+        if own_con:
+            con = duckdb.connect(self.db_path, read_only=True)
+            con.execute("PRAGMA threads=8;")
         try:
             # 1. 标的基本信息
             sec_df = con.execute("""
@@ -128,7 +220,8 @@ class DailyUpdater:
                 GROUP BY symbol
             """).df()
         finally:
-            con.close()
+            if own_con:
+                con.close()
 
         # 合并各表信息
         plan_df = sec_df.merge(d_df, on="symbol", how="left")
@@ -141,17 +234,17 @@ class DailyUpdater:
             daily_target_date = to_date(daily_target_date)
 
         tasks = []
-        for _, row in plan_df.iterrows():
-            sym = row["symbol"]
-            last_d = to_date(row["last_d_date"])
-            last_seq = int(row["last_bar_seq"]) if pd.notnull(row["last_bar_seq"]) else -1
-            last_close = float(row["last_close"]) if pd.notnull(row["last_close"]) else None
-            last_m = to_date(row["last_m_date"])
-            last_slot = int(row["last_m_slot"]) if pd.notnull(row["last_m_slot"]) else 0
-            last_m_adj = float(row["last_m_adj"]) if (pd.notnull(row.get("last_m_adj")) and not pd.isna(row.get("last_m_adj"))) else None
-            latest_adj = float(row["latest_adj_factor"]) if pd.notnull(row["latest_adj_factor"]) else 1.0
-            last_daily_adj = float(row["last_daily_adj"]) if pd.notnull(row["last_daily_adj"]) else None
-            liutongguben = extract_liutongguben({"liutongguben": row.get("liutongguben")})
+        for row in plan_df.itertuples(index=False):
+            sym = row.symbol
+            last_d = to_date(row.last_d_date)
+            last_seq = int(row.last_bar_seq) if pd.notnull(row.last_bar_seq) else -1
+            last_close = float(row.last_close) if pd.notnull(row.last_close) else None
+            last_m = to_date(row.last_m_date)
+            last_slot = int(row.last_m_slot) if pd.notnull(row.last_m_slot) else 0
+            last_m_adj = float(row.last_m_adj) if pd.notnull(row.last_m_adj) else None
+            latest_adj = float(row.latest_adj_factor) if pd.notnull(row.latest_adj_factor) else 1.0
+            last_daily_adj = float(row.last_daily_adj) if pd.notnull(row.last_daily_adj) else None
+            liutongguben = extract_liutongguben({"liutongguben": row.liutongguben})
 
             # 检查日线是否需要更新到 daily_target_date
             needs_daily = True
@@ -167,7 +260,7 @@ class DailyUpdater:
                     needs_minute = False
 
             # 若标的已退市且数据已更新至退市日或之后，或当前已超过退市日 15 天（防长期停牌无效轮询），则不再产生更新任务
-            delist_d = to_date(row.get("delist_date"))
+            delist_d = to_date(row.delist_date)
             if delist_d is not None:
                 if (last_d is not None and last_d >= delist_d) or (
                     target_date > delist_d + datetime.timedelta(days=15)
@@ -178,8 +271,8 @@ class DailyUpdater:
             if needs_daily or needs_minute:
                 tasks.append({
                     "symbol": sym,
-                    "code": row["code"],
-                    "sec_type": row["sec_type"],
+                    "code": row.code,
+                    "sec_type": row.sec_type,
                     "latest_adj_factor": latest_adj,
                     "liutongguben": liutongguben,
                     "last_daily_adj": last_daily_adj,
@@ -202,7 +295,7 @@ class DailyUpdater:
         self, task: Dict, target_date: datetime.date
     ) -> Optional[Dict]:
         """单只标的拉取行情与增量计算核心逻辑。
-        返回可供主线程批量写入的字典，若无新数据则返回 None。
+        返回可供主线程批量写入的轻量 _SymbolResult，若无新数据则返回 None。
         """
         sym = task["symbol"]
         sec_type = task["sec_type"]
@@ -218,25 +311,33 @@ class DailyUpdater:
         needs_daily = task.get("needs_daily", True)
         needs_minute = task.get("needs_minute", True)
         allow_intraday = task.get("allow_intraday", False)
+        is_friday_audit = bool(
+            task.get("is_friday_audit", (target_date is not None and target_date.weekday() == 4))
+        )
+        quote_last_close = task.get("quote_last_close")
 
         # 锚定日线复权因子基准：优先使用日线快照中最后一条真实成交日的复权因子；
         # 仅当该标的在 daily_snapshot 无记录时才回退使用 security_info.latest_adj_factor
-        curr_adj = float(last_daily_adj) if (last_daily_adj is not None and not pd.isna(last_daily_adj)) else float(latest_adj)
+        curr_adj = (
+            float(last_daily_adj)
+            if (last_daily_adj is not None and not pd.isna(last_daily_adj))
+            else float(latest_adj)
+        )
 
         # 1. 还原增量状态 (从外部注入的 states_dict 中获取，避免子线程重复连接数据库)
         states_dict = task.get("states_dict") or {}
         daily_states = {p: states_dict.get(p, PeriodState.initial(sym, p)) for p in DAILY_PERIOD_NAMES}
         minute_states = {p: states_dict.get(p, PeriodState.initial(sym, p)) for p in MINUTE_PERIOD_NAMES}
 
-        # 动态计算拉取窗口大小 (根据日期间隔动态计算，最大 800 条)
-        days_gap_d = (daily_target_date - last_d).days if (last_d and daily_target_date) else 30
-        daily_offset = min(max(days_gap_d + 10, 15), 800)
+        # 按实际工作日跨度动态收敛拉取窗口，大幅减少冗余 K 线传输与解析
+        bdays_d = _count_weekdays_between(last_d, daily_target_date, default_days=20)
+        daily_offset = min(max(bdays_d + 4, 8), 800)
 
         if last_m is not None and last_m == target_date:
             minute_offset = min(max(16 - last_m_slot + 2, 4), 16)
         else:
-            days_gap_m = (target_date - last_m).days if (last_m and target_date) else 10
-            minute_offset = min(max((days_gap_m + 3) * 16, 48), 800)
+            bdays_m = _count_weekdays_between(last_m, target_date, default_days=10)
+            minute_offset = min(max(bdays_m * 16 + 8, 20), 800)
 
         # 2. 拉取日线增量数据（仅当 needs_daily 且过滤 <= daily_target_date，绝不入库未收盘日线）
         df_new_d = pd.DataFrame()
@@ -267,6 +368,8 @@ class DailyUpdater:
         adj_by_date: Dict[datetime.date, float] = {}
         adj_factor_changed = False
         events = None
+        xdxr_skipped_by_quote = False
+        finance_skipped = False
 
         if sec_type == "STOCK":
             with self._xdxr_lock:
@@ -296,12 +399,48 @@ class DailyUpdater:
                 and (last_m is None or last_m < target_date)
             )
 
+            # 方案 B 批量行情预筛：周一~周四单日正常推进且交易所昨收严格等于库内前收（未除权）时，免调单股 xdxr
+            db_last_close = task.get("last_close")
+            days_since_last_d = (target_date - last_d).days if (last_d and target_date) else 999
+            is_single_day_step = (
+                (
+                    not df_new_d.empty
+                    and len(df_new_d) == 1
+                    and df_new_d.iloc[0]["trade_date"] == target_date
+                    and (df_new_m.empty or (df_new_m["trading_date"] == target_date).all())
+                )
+                or (
+                    df_new_d.empty
+                    and has_intraday_preview
+                    and (df_new_m["trading_date"] == target_date).all()
+                )
+            )
+            can_skip_xdxr_by_quote = (
+                not is_friday_audit
+                and not xdxr_failed_prev
+                and is_single_day_step
+                and days_since_last_d <= 4
+                and quote_last_close is not None
+                and db_last_close is not None
+                and math.isfinite(quote_last_close)
+                and math.isfinite(db_last_close)
+                and quote_last_close > 0.0
+                and db_last_close > 0.0
+                and abs(quote_last_close - db_last_close) <= 1e-4
+            )
+
             if reuse_intraday_adj:
                 base_daily_adj = curr_adj
                 curr_adj = float(last_m_adj)
                 df_new_d["adj_factor"] = curr_adj
                 if abs(curr_adj - base_daily_adj) > 1e-6:
                     adj_factor_changed = True
+                if not df_new_m.empty:
+                    df_new_m["adj_factor"] = curr_adj
+            elif (not df_new_d.empty or has_intraday_preview) and can_skip_xdxr_by_quote:
+                xdxr_skipped_by_quote = True
+                if not df_new_d.empty:
+                    df_new_d["adj_factor"] = curr_adj
                 if not df_new_m.empty:
                     df_new_m["adj_factor"] = curr_adj
             elif not df_new_d.empty or has_intraday_preview:
@@ -334,8 +473,8 @@ class DailyUpdater:
                 prev_d_date = last_d
                 if not df_new_d.empty:
                     adj_list = []
-                    for _, r in df_new_d.iterrows():
-                        t_date = r["trade_date"]
+                    for r in df_new_d.itertuples(index=False):
+                        t_date = r.trade_date
                         for ev_date, ev in sorted_events:
                             if (prev_d_date is None or ev_date > prev_d_date) and ev_date <= t_date:
                                 curr_adj = calculate_next_adj_factor(curr_adj, prev_c, ev)
@@ -351,7 +490,7 @@ class DailyUpdater:
                                 })
                         adj_by_date[t_date] = curr_adj
                         adj_list.append(curr_adj)
-                        prev_c = r["close"]
+                        prev_c = r.close
                         prev_d_date = t_date
                     df_new_d["adj_factor"] = adj_list
 
@@ -383,7 +522,11 @@ class DailyUpdater:
             elif not df_new_m.empty:
                 # 情况 B: 同日盘中 Slot 2~16 增量推进，免重复拉取除权接口，直接复用当日已入库分钟线的复权因子
                 if last_m is not None and last_m == target_date:
-                    intra_adj = float(last_m_adj) if (last_m_adj is not None and not pd.isna(last_m_adj)) else float(latest_adj)
+                    intra_adj = (
+                        float(last_m_adj)
+                        if (last_m_adj is not None and not pd.isna(last_m_adj))
+                        else float(latest_adj)
+                    )
                 else:
                     intra_adj = curr_adj
                 df_new_m["adj_factor"] = intra_adj
@@ -394,79 +537,97 @@ class DailyUpdater:
             if not df_new_m.empty:
                 df_new_m["adj_factor"] = 1.0
 
-        # 持久化写回 security_info 的最新复权因子：
-        # 当日线实际入库推进，或盘中除权因子发生变更时，持久化新因子；
-        # 同日盘中增量推进时复用 intra_adj
+        # 持久化写回 security_info 的最新复权因子
         if not df_new_d.empty or adj_factor_changed:
             persisted_adj = curr_adj
         elif not df_new_m.empty and last_m is not None and last_m == target_date:
-            persisted_adj = float(last_m_adj) if (last_m_adj is not None and not pd.isna(last_m_adj)) else float(latest_adj)
+            persisted_adj = (
+                float(last_m_adj)
+                if (last_m_adj is not None and not pd.isna(last_m_adj))
+                else float(latest_adj)
+            )
         else:
             persisted_adj = latest_adj
 
-        # 4.5 个股新日线入库前刷新流通股本 liutongguben（指数与停牌无新日线标的跳过）
+        # 4.5 个股新日线入库前按需刷新流通股本 liutongguben（缺失、周五兜底、发生除权或股本变动时拉取）
         db_ltgb = extract_liutongguben({"liutongguben": task.get("liutongguben")})
         active_ltgb = db_ltgb if sec_type == "STOCK" else None
         liutongguben_changed = False
         if sec_type == "STOCK" and not df_new_d.empty:
-            fin_info = self.fetcher.fetch_finance_info(sym)
-            fetched_ltgb = extract_liutongguben(fin_info)
-            if fetched_ltgb is None and db_ltgb is None:
-                if events is not None:
-                    fetched_ltgb = extract_liutongguben_from_xdxr(events)
-                elif fin_info is None or isinstance(fin_info, dict):
-                    events = self.fetcher.fetch_xdxr_events(sym)
-                    fetched_ltgb = extract_liutongguben_from_xdxr(events)
-            if fetched_ltgb is not None:
-                if db_ltgb is None or abs(fetched_ltgb - db_ltgb) > 1e-3:
-                    liutongguben_changed = True
-                active_ltgb = fetched_ltgb
+            max_new_d_date = df_new_d["trade_date"].iloc[-1]
+            need_finance_refresh = (
+                db_ltgb is None
+                or is_friday_audit
+                or adj_factor_changed
+                or _has_share_change_in_window(events, last_d, max_new_d_date)
+            )
+            if need_finance_refresh:
+                fin_info = self.fetcher.fetch_finance_info(sym)
+                fetched_ltgb = extract_liutongguben(fin_info)
+                if fetched_ltgb is None and db_ltgb is None:
+                    if events is not None:
+                        fetched_ltgb = extract_liutongguben_from_xdxr(events)
+                    elif fin_info is None or isinstance(fin_info, dict):
+                        events = self.fetcher.fetch_xdxr_events(sym)
+                        fetched_ltgb = extract_liutongguben_from_xdxr(events)
+                if fetched_ltgb is not None:
+                    if db_ltgb is None or abs(fetched_ltgb - db_ltgb) > 1e-3:
+                        liutongguben_changed = True
+                    active_ltgb = fetched_ltgb
+            else:
+                finance_skipped = True
 
-        # 5. 计算日线快照与 turn10
-        df_d_snap = pd.DataFrame()
+        # 5. 计算日线快照列字典与 turn10
+        daily_cols: Optional[Dict[str, Any]] = None
+        daily_rows = 0
         if not df_new_d.empty:
             df_new_d["symbol"] = sym
             df_new_d["code"] = task["code"]
-            df_new_d["bar_seq"] = range(last_bar_seq + 1, last_bar_seq + 1 + len(df_new_d))
-            df_d_snap, daily_states = MultiCycleKDJEngine.compute_daily_snapshot(
+            df_new_d["bar_seq"] = np.arange(
+                last_bar_seq + 1, last_bar_seq + 1 + len(df_new_d), dtype=np.int32
+            )
+            daily_cols, daily_states = MultiCycleKDJEngine.compute_daily_columns(
                 df_new_d,
                 init_states=daily_states,
                 prev_volumes=task.get("prev_daily_volumes"),
                 liutongguben=active_ltgb,
             )
+            daily_rows = len(df_new_d)
 
-        # 6. 计算 15 分钟线快照
-        df_m_snap = pd.DataFrame()
+        # 6. 计算 15 分钟线快照列字典
+        minute_cols: Optional[Dict[str, Any]] = None
+        minute_rows = 0
         if not df_new_m.empty:
             df_new_m["symbol"] = sym
             df_new_m["code"] = task["code"]
-            df_m_snap, minute_states = MultiCycleKDJEngine.compute_minute_snapshot(
+            minute_cols, minute_states = MultiCycleKDJEngine.compute_minute_columns(
                 df_new_m, cutoff_date=None, init_states=minute_states
             )
+            minute_rows = len(df_new_m)
 
-        # 7. 按需序列化已发生数据推进的周期增量状态（未推进的周期绝不冗余重写）
-        all_updated_states = []
-        if not df_new_d.empty:
+        # 7. 按需收集已发生数据推进的周期增量状态（延迟到主线程一次性转 DataFrame）
+        all_updated_states: List[PeriodState] = []
+        if daily_rows > 0:
             all_updated_states.extend(daily_states.values())
-        if not df_new_m.empty:
+        if minute_rows > 0:
             all_updated_states.extend(minute_states.values())
-        df_state = (
-            states_to_df(all_updated_states, updated_at=get_cn_now())
-            if all_updated_states
-            else pd.DataFrame()
-        )
 
-        return {
+        return _SymbolResult({
             "symbol": sym,
             "latest_adj_factor": persisted_adj,
             "adj_factor_changed": adj_factor_changed,
             "liutongguben": active_ltgb,
             "liutongguben_changed": liutongguben_changed,
-            "daily_snap": df_d_snap,
-            "minute_snap": df_m_snap,
-            "state_df": df_state,
+            "daily_cols": daily_cols,
+            "daily_rows": daily_rows,
+            "minute_cols": minute_cols,
+            "minute_rows": minute_rows,
+            "states_list": all_updated_states,
+            "state_updated_at": get_cn_now(),
             "corp_actions": new_corp_actions,
-        }
+            "xdxr_skipped_by_quote": xdxr_skipped_by_quote,
+            "finance_skipped": finance_skipped,
+        })
 
     def _flush_results_to_db(
         self,
@@ -483,17 +644,55 @@ class DailyUpdater:
                     con_chk.close()
             return 0, 0, 0
 
-        d_list = [r["daily_snap"] for r in batch_results if not r["daily_snap"].empty]
-        m_list = [r["minute_snap"] for r in batch_results if not r["minute_snap"].empty]
-        s_list = [r["state_df"] for r in batch_results if not r["state_df"].empty]
+        cn_now = get_cn_now()
+
+        # 优先走零碎片列数组拼接路径，同时兼容旧格式 DataFrame 输入
+        d_col_list = [r["daily_cols"] for r in batch_results if r.get("daily_cols")]
+        if d_col_list:
+            b_df_d = _concat_col_dicts(d_col_list, DAILY_SNAPSHOT_COLUMNS)
+        else:
+            d_list = [
+                r["daily_snap"]
+                for r in batch_results
+                if "daily_snap" in r and not r["daily_snap"].empty
+            ]
+            b_df_d = pd.concat(d_list, ignore_index=True) if d_list else pd.DataFrame()
+
+        m_col_list = [r["minute_cols"] for r in batch_results if r.get("minute_cols")]
+        if m_col_list:
+            b_df_m = _concat_col_dicts(m_col_list, MINUTE_SNAPSHOT_COLUMNS)
+        else:
+            m_list = [
+                r["minute_snap"]
+                for r in batch_results
+                if "minute_snap" in r and not r["minute_snap"].empty
+            ]
+            b_df_m = pd.concat(m_list, ignore_index=True) if m_list else pd.DataFrame()
+
+        all_states: List[PeriodState] = []
+        legacy_s_list = []
+        for r in batch_results:
+            st_list = r.get("states_list")
+            if st_list:
+                all_states.extend(st_list)
+            elif "state_df" in r and not r["state_df"].empty:
+                legacy_s_list.append(r["state_df"])
+        if all_states and not legacy_s_list:
+            b_df_s = states_to_df(all_states, updated_at=cn_now)
+        elif legacy_s_list and not all_states:
+            b_df_s = pd.concat(legacy_s_list, ignore_index=True)
+        elif all_states and legacy_s_list:
+            b_df_s = pd.concat(
+                [states_to_df(all_states, updated_at=cn_now)] + legacy_s_list,
+                ignore_index=True,
+            )
+        else:
+            b_df_s = pd.DataFrame()
+
         ca_list = []
         for r in batch_results:
             if r.get("corp_actions"):
                 ca_list.extend(r["corp_actions"])
-
-        b_df_d = pd.concat(d_list, ignore_index=True) if d_list else pd.DataFrame()
-        b_df_m = pd.concat(m_list, ignore_index=True) if m_list else pd.DataFrame()
-        b_df_s = pd.concat(s_list, ignore_index=True) if s_list else pd.DataFrame()
         b_df_ca = (
             pd.DataFrame(ca_list).drop_duplicates(
                 subset=["symbol", "event_date", "category"], keep="last"
@@ -539,11 +738,12 @@ class DailyUpdater:
                 )
                 con.unregister("tmp_batch_ca")
 
-            cn_now = get_cn_now()
             adj_updates = [
                 {"symbol": r["symbol"], "latest_adj_factor": r["latest_adj_factor"]}
                 for r in batch_results
-                if not r["daily_snap"].empty or r.get("adj_factor_changed")
+                if (r.get("daily_rows", 0) > 0)
+                or ("daily_snap" in r and not r["daily_snap"].empty)
+                or r.get("adj_factor_changed")
             ]
             if adj_updates:
                 df_adj_upd = pd.DataFrame(adj_updates).drop_duplicates(
@@ -603,7 +803,7 @@ class DailyUpdater:
         total_start = time.perf_counter()
         logger.info("=== 启动日常增量更新流程 ===")
 
-        # 0. 并发预检通达信节点池，临时屏蔽异常/缺线节点并按 /24 子网配额与延时择优排序
+        # 0. 并发预检通达信节点池，临时屏蔽异常与慢尾节点并按 /24 子网配额与延时择优排序
         t_prescan_start = time.perf_counter()
         if isinstance(self.fetcher, TdxFetcher):
             self.fetcher.refresh_server_pool()
@@ -623,54 +823,57 @@ class DailyUpdater:
             daily_target_date = target_date
             minute_target_date = target_date
 
+        is_friday_audit = minute_target_date.weekday() == 4
         logger.info(
-            f"市场判定: 日线目标日={daily_target_date}, 分钟目标日={minute_target_date}, 是否完整收盘={is_closed}, allow_intraday={allow_intraday}"
+            f"市场判定: 日线目标日={daily_target_date}, 分钟目标日={minute_target_date}, "
+            f"是否完整收盘={is_closed}, allow_intraday={allow_intraday}, 周五全量校验={is_friday_audit}"
         )
 
-        # 2. 分析更新任务
-        tasks = self.get_update_plan(
-            target_date=minute_target_date,
-            allow_intraday=allow_intraday,
-            daily_target_date=daily_target_date,
-        )
-        if limit is not None and limit > 0:
-            tasks = tasks[:limit]
-
-        total_tasks = len(tasks)
-        if total_tasks == 0:
-            t_plan_state = round(time.perf_counter() - t_plan_start, 2)
-            elapsed = round(time.perf_counter() - total_start, 2)
-            logger.info(
-                f"全市场标的均已是最新状态，无需更新！[预检={t_prescan:.2f}s | 计划检查={t_plan_state:.2f}s | 总耗时={elapsed:.2f}s]"
-            )
-            return {
-                "status": "SKIPPED_ALREADY_UP_TO_DATE",
-                "target_date": minute_target_date,
-                "symbols_updated": 0,
-                "elapsed_seconds": elapsed,
-            }
-
-        # 单次前置读取本轮全部所需标的的按需 incremental_state（消除循环内多次连接开关）
-        any_needs_daily = any(t["needs_daily"] for t in tasks)
-        any_needs_minute = any(t["needs_minute"] for t in tasks)
-        if any_needs_daily and any_needs_minute:
-            target_periods = list(DAILY_PERIOD_NAMES) + list(MINUTE_PERIOD_NAMES)
-        elif any_needs_daily:
-            target_periods = list(DAILY_PERIOD_NAMES)
-        elif any_needs_minute:
-            target_periods = list(MINUTE_PERIOD_NAMES)
-        else:
-            target_periods = []
-
+        # 2. 单只读连接完成更新计划分析 + 增量状态与近 9 日成交量前置读取（消除重复开关连接）
         states_by_sym: Dict[str, Dict[str, PeriodState]] = {}
         prev_vols_by_sym: Dict[str, List[float]] = {}
-        if target_periods:
-            all_symbols = [t["symbol"] for t in tasks]
-            period_sql = ", ".join(f"'{p}'" for p in target_periods)
-            con_st = duckdb.connect(self.db_path, read_only=True)
-            try:
-                con_st.register("tmp_all_syms", pd.DataFrame({"symbol": all_symbols}))
-                st_rows = con_st.execute(f"""
+        target_periods: List[str] = []
+
+        con_ro = duckdb.connect(self.db_path, read_only=True)
+        try:
+            con_ro.execute("PRAGMA threads=8;")
+            tasks = self.get_update_plan(
+                target_date=minute_target_date,
+                allow_intraday=allow_intraday,
+                daily_target_date=daily_target_date,
+                con=con_ro,
+            )
+            if limit is not None and limit > 0:
+                tasks = tasks[:limit]
+
+            total_tasks = len(tasks)
+            if total_tasks == 0:
+                t_plan_state = round(time.perf_counter() - t_plan_start, 2)
+                elapsed = round(time.perf_counter() - total_start, 2)
+                logger.info(
+                    f"全市场标的均已是最新状态，无需更新！[预检={t_prescan:.2f}s | 计划检查={t_plan_state:.2f}s | 总耗时={elapsed:.2f}s]"
+                )
+                return {
+                    "status": "SKIPPED_ALREADY_UP_TO_DATE",
+                    "target_date": minute_target_date,
+                    "symbols_updated": 0,
+                    "elapsed_seconds": elapsed,
+                }
+
+            any_needs_daily = any(t["needs_daily"] for t in tasks)
+            any_needs_minute = any(t["needs_minute"] for t in tasks)
+            if any_needs_daily and any_needs_minute:
+                target_periods = list(DAILY_PERIOD_NAMES) + list(MINUTE_PERIOD_NAMES)
+            elif any_needs_daily:
+                target_periods = list(DAILY_PERIOD_NAMES)
+            elif any_needs_minute:
+                target_periods = list(MINUTE_PERIOD_NAMES)
+
+            if target_periods:
+                all_symbols = [t["symbol"] for t in tasks]
+                period_sql = ", ".join(f"'{p}'" for p in target_periods)
+                con_ro.register("tmp_all_syms", pd.DataFrame({"symbol": all_symbols}))
+                st_rows = con_ro.execute(f"""
                     SELECT s.symbol, s.period, s.last_closed_bucket_id, s.closed_highs_adj, s.closed_lows_adj,
                            s.sk_closed, s.sd_closed, s.mk_closed, s.md_closed, s.last_valid_rsv13, s.last_valid_rsv104,
                            s.bar_count, s.high_adj, s.low_adj, s.updated_at
@@ -678,7 +881,7 @@ class DailyUpdater:
                     JOIN tmp_all_syms b ON s.symbol = b.symbol
                     WHERE s.period IN ({period_sql})
                 """).fetchall()
-                con_st.unregister("tmp_all_syms")
+                con_ro.unregister("tmp_all_syms")
 
                 if any_needs_daily:
                     daily_stock_reqs = [
@@ -687,32 +890,66 @@ class DailyUpdater:
                         if t["needs_daily"] and t["sec_type"] == "STOCK" and t["last_bar_seq"] >= 0
                     ]
                     if daily_stock_reqs:
-                        con_st.register("tmp_vol_req", pd.DataFrame(daily_stock_reqs))
-                        vol_rows = con_st.execute("""
+                        con_ro.register("tmp_vol_req", pd.DataFrame(daily_stock_reqs))
+                        vol_rows = con_ro.execute("""
                             SELECT d.symbol, d.volume
                             FROM daily_snapshot d
                             JOIN tmp_vol_req r ON d.symbol = r.symbol AND d.bar_seq >= r.min_seq
                             ORDER BY d.symbol ASC, d.bar_seq ASC
                         """).fetchall()
-                        con_st.unregister("tmp_vol_req")
+                        con_ro.unregister("tmp_vol_req")
                         for sym_v, vol_v in vol_rows:
                             prev_vols_by_sym.setdefault(sym_v, []).append(
                                 float(vol_v) if (vol_v is not None and not pd.isna(vol_v)) else np.nan
                             )
-            finally:
-                con_st.close()
 
-            for r in st_rows:
-                st_obj = PeriodState.from_db_row(r)
-                states_by_sym.setdefault(st_obj.symbol, {})[st_obj.period] = st_obj
-
-        for t in tasks:
-            t["states_dict"] = states_by_sym.get(t["symbol"], {})
-            t["prev_daily_volumes"] = prev_vols_by_sym.get(t["symbol"], [])
+                for r in st_rows:
+                    st_obj = PeriodState.from_db_row(r)
+                    states_by_sym.setdefault(st_obj.symbol, {})[st_obj.period] = st_obj
+        finally:
+            con_ro.close()
 
         t_plan_state = round(time.perf_counter() - t_plan_start, 2)
+
+        # 2.5 周一~周四批量拉取个股交易所昨收参考价，用于高速预筛除权标的
+        t_quote_start = time.perf_counter()
+        quote_last_close_map: Dict[str, float] = {}
+        if not is_friday_audit and hasattr(self.fetcher, "fetch_quotes_last_close"):
+            quote_candidates = [
+                t["symbol"]
+                for t in tasks
+                if t["sec_type"] == "STOCK"
+                and t["last_d_date"] is not None
+                and t["last_close"] is not None
+                and (minute_target_date - t["last_d_date"]).days <= 4
+                and (
+                    t["needs_daily"]
+                    or (
+                        allow_intraday
+                        and minute_target_date > daily_target_date
+                        and (t["last_m_date"] is None or t["last_m_date"] < minute_target_date)
+                    )
+                )
+            ]
+            if quote_candidates:
+                raw_quotes = self.fetcher.fetch_quotes_last_close(
+                    quote_candidates,
+                    max_workers=min(self.max_workers, 12),
+                )
+                if isinstance(raw_quotes, dict):
+                    quote_last_close_map = raw_quotes
+        t_quote_prescreen = round(time.perf_counter() - t_quote_start, 2)
+
+        for t in tasks:
+            sym = t["symbol"]
+            t["states_dict"] = states_by_sym.get(sym, {})
+            t["prev_daily_volumes"] = prev_vols_by_sym.get(sym, [])
+            t["is_friday_audit"] = is_friday_audit
+            t["quote_last_close"] = quote_last_close_map.get(sym)
+
         logger.info(
-            f"本次共有 {total_tasks} 只标的需要更新 (前置按需读取状态 {len(target_periods)} 周期, 耗时 {t_plan_state:.2f}s)"
+            f"本次共有 {total_tasks} 只标的需要更新 (前置按需读取状态 {len(target_periods)} 周期, "
+            f"耗时 {t_plan_state:.2f}s | 行情预筛 {len(quote_last_close_map)} 只, 耗时 {t_quote_prescreen:.2f}s)"
         )
 
         # 3. 全量连续流式线程池拉取与 KDJ 计算（消除 500 标的同步屏障等待）
@@ -724,6 +961,8 @@ class DailyUpdater:
         completed_tasks = 0
         buffered_d_rows = 0
         buffered_m_rows = 0
+        xdxr_skipped_cnt = 0
+        finance_skipped_cnt = 0
         write_seconds_acc = 0.0
 
         t_compute_start = time.perf_counter()
@@ -738,8 +977,22 @@ class DailyUpdater:
                     res = fut.result()
                     if res is not None:
                         buffered_results.append(res)
-                        buffered_d_rows += len(res["daily_snap"])
-                        buffered_m_rows += len(res["minute_snap"])
+                        d_cnt = (
+                            res["daily_rows"]
+                            if "daily_rows" in res
+                            else len(res["daily_snap"])
+                        )
+                        m_cnt = (
+                            res["minute_rows"]
+                            if "minute_rows" in res
+                            else len(res["minute_snap"])
+                        )
+                        buffered_d_rows += d_cnt
+                        buffered_m_rows += m_cnt
+                        if res.get("xdxr_skipped_by_quote"):
+                            xdxr_skipped_cnt += 1
+                        if res.get("finance_skipped"):
+                            finance_skipped_cnt += 1
                 except Exception as e:
                     t = futures[fut]
                     logger.error(f"{t['symbol']} 处理异常: {e}")
@@ -784,8 +1037,9 @@ class DailyUpdater:
             f"=== 增量更新完成! 标的数={updated_symbols}, 日线={total_d_rows:,}, 分钟线={total_m_rows:,}, 总耗时={elapsed}s ==="
         )
         logger.info(
-            f"阶段耗时拆解: 预检={t_prescan:.2f}s | 计划与状态读取={t_plan_state:.2f}s | "
-            f"网络拉取与KDJ计算={t_compute:.2f}s | DuckDB写入与Checkpoint={t_write:.2f}s | 总耗时={elapsed:.2f}s"
+            f"阶段耗时拆解: 预检={t_prescan:.2f}s | 计划与状态读取={t_plan_state:.2f}s | 行情预筛={t_quote_prescreen:.2f}s | "
+            f"网络拉取与KDJ计算={t_compute:.2f}s | DuckDB写入与Checkpoint={t_write:.2f}s | 总耗时={elapsed:.2f}s | "
+            f"RPC剪枝(跳过xdxr={xdxr_skipped_cnt}, 跳过finance={finance_skipped_cnt})"
         )
 
         return {

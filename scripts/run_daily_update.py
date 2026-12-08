@@ -6,7 +6,7 @@ scripts/run_daily_update.py —— 全市场日常/盘中增量更新执行入�
     python scripts/run_daily_update.py                      # 默认更新全市场（盘后）
     python scripts/run_daily_update.py --allow-intraday      # 盘中同步最新分钟线
     python scripts/run_daily_update.py --limit 10            # 仅更新 10 只标的
-    python scripts/run_daily_update.py --workers 24          # 指定 24 线程并发
+    python scripts/run_daily_update.py --workers 32          # 指定 32 线程并发
     python scripts/run_daily_update.py --batch-size 500      # 每批 500 只标的
 """
 
@@ -67,8 +67,8 @@ def main():
     parser.add_argument(
         "--workers",
         type=int,
-        default=24,
-        help="数据拉取并发线程数 (默认 24)",
+        default=32,
+        help="数据拉取并发线程数 (默认 32)",
     )
     parser.add_argument(
         "--batch-size",
