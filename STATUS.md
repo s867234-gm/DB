@@ -1,4 +1,4 @@
 # Project Status
-- **当前进度**：已完成盘后更新提速方案 B 的全部落地（Batch 1 + Batch 2，全量单元测试通过）。核心优化包括：Numba `cache=True` 磁盘缓存、列字典直出与主线程一次性 `np.concatenate` 批量写库（消除 1.6 万次小表 `pd.concat`）、字符串切片替换高频 `strptime`、TDX 节点池按延时剔除慢尾节点与 `1.0s` 熔断、工作日动态收敛 `daily_offset`/`minute_offset`、单只读 DuckDB 连接复用、周一~周四 `quotes` 批量预筛 `xdxr` + `finance` 按需刷新（周五全量兜底校验），以及默认并发提升至 32 线程。
-- **已排除方案/踩坑点**：`_SymbolResult` 惰性构造 `daily_snap`/`minute_snap`/`state_df` 保持与历史调用及单测 100% 兼容；`quotes` 预筛严格校验真实 `dict` 返回值并避开周五/盘中失败/停牌跨日（>4 天），杜绝除权漏检与测试 mock 干扰。
-- **下一步计划**：重跑 `enable_auto_update.bat` 刷新 Windows 计划任务为 `--workers 32`，并于下一交易日 15:32 实测对比盘后更新日志耗时。
+- **当前进度**：已完成 12-09 实盘日志 Review 暴露的 3 项 P1 问题修复并通过全量单元测试：1）`incremental_state` 改为按单标的 `(needs_daily, needs_minute)` 精确过滤读取，消除停牌股牵连全市场误读 12 周期；2）盘后复用 `last_m_adj` 增加跨进程防除权漏检校验（周一~周四由 `quotes` 昨收哨兵二次确认、周五未变更强制补拉 `xdxr`），日志细分展示 `复用盘中xdxr` 与 `预筛跳过xdxr`；3）TDX 节点池剔除慢尾 BGP 节点、默认收敛至 `max_active=6 / min_active=4`，预检按纯核心 K 线 RPC 延时排序并加单节点总耗时截止保护。
+- **已排除方案/踩坑点**：未引入额外跨进程失败状态文件以保持 KISS，直接复用现有 `0.26s` 批量 `quotes` 作为跨进程兜底哨兵；同时兼容了 `test_updater.py` 中周五盘中已算出新因子时的盘后复用断言。
+- **下一步计划**：下一交易日观察盘中 16 轮与 15:32 盘后日志中 `按需读取状态` 行数/耗时、节点池稳定度及 `复用盘中xdxr` 计数，并排查 14:31~15:01 本机磁盘/CPU 争抢来源。

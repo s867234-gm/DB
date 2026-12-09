@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-tests/test_speed_opt.py —— 盘后更新提速方案 B 专项单元测试
+tests/test_speed_opt.py —— 盘后更新提速方案 B 与 P1 加固专项单元测试
 """
 
 import datetime
@@ -14,9 +14,12 @@ import pytest
 
 from src.fetcher import TdxConnectionPool, TdxFetcher
 from src.kdj_engine import (
+    DAILY_PERIOD_NAMES,
     DAILY_SNAPSHOT_COLUMNS,
+    MINUTE_PERIOD_NAMES,
     MINUTE_SNAPSHOT_COLUMNS,
     MultiCycleKDJEngine,
+    PeriodState,
     states_to_df,
 )
 from src.schema import create_tables
@@ -52,7 +55,8 @@ def _seed_stock_db(db_file: str, last_date: datetime.date, last_close: float = 1
         con.register("tmp_d", snap)
         con.execute("INSERT INTO daily_snapshot BY NAME SELECT * FROM tmp_d")
         con.unregister("tmp_d")
-        con.register("tmp_s", states_to_df(list(st.values())))
+        all_st = list(st.values()) + [PeriodState.initial(sym, p) for p in MINUTE_PERIOD_NAMES]
+        con.register("tmp_s", states_to_df(all_st))
         con.execute("INSERT INTO incremental_state BY NAME SELECT * FROM tmp_s")
         con.unregister("tmp_s")
     con.close()
@@ -166,6 +170,59 @@ def test_fetch_quotes_last_close_and_slow_node_pruning(monkeypatch):
     pool.disconnect_thread()
 
 
+def test_probe_excludes_connect_jitter_from_latency_ranking(monkeypatch):
+    """测试预检按纯核心 K 线 RPC 耗时排序，剥离 TCP 握手抖动且默认收敛至 6 台节点"""
+    servers = [
+        ("139.9.50.1", 7709, "fast_kline_1"),
+        ("139.9.43.1", 7709, "fast_kline_2"),
+        ("139.9.90.1", 7709, "fast_kline_3"),
+        ("222.247.45.1", 7709, "fast_kline_4"),
+        ("124.232.133.1", 7709, "fast_kline_5"),
+        ("148.70.31.1", 7709, "fast_kline_6"),
+        ("114.28.173.1", 7709, "slow_kline_7"),
+    ]
+
+    class JitterMockApi:
+        def __init__(self, heartbeat=False):
+            self.ip = None
+            self.client = None
+
+        def connect(self, ip, port, time_out=2.0):
+            self.ip = ip
+            if ip.startswith("139.9.50."):
+                # 模拟仅 TCP 握手偶发抖动，但核心 K 线极快
+                time.sleep(0.12)
+            self.client = object()
+            return True
+
+        def disconnect(self):
+            self.client = None
+
+        def get_security_bars(self, category, market, code, start, count):
+            if category == 4 and self.ip.startswith("114.28.173."):
+                time.sleep(0.15)
+            return [{"close": 1.0}]
+
+        def get_xdxr_info(self, market, code):
+            return []
+
+        def get_finance_info(self, market, code):
+            return {"liutongguben": 100_000_000.0}
+
+        def get_security_quotes(self, req_list):
+            return [{"market": m, "code": c, "last_close": 10.0} for m, c in req_list]
+
+    monkeypatch.setattr("src.fetcher.TdxHq_API", JitterMockApi)
+    pool = TdxConnectionPool(servers=servers)
+    res = pool.probe_and_filter_servers(timeout=1.0)
+    assert res["fallback"] is False
+    assert len(pool.servers) == 6
+    selected_names = [s[2] for s in pool.servers]
+    assert "fast_kline_1" in selected_names
+    assert "slow_kline_7" not in selected_names
+    pool.disconnect_thread()
+
+
 def test_weekday_quote_prescreen_and_friday_full_audit(tmp_path, monkeypatch):
     """测试周一~周四 quotes 预筛跳过 xdxr/finance、遇除权必拉 xdxr，以及周五全量兜底刷新"""
     db_file = str(tmp_path / "test_scheme_b.duckdb")
@@ -254,3 +311,186 @@ def test_weekday_quote_prescreen_and_friday_full_audit(tmp_path, monkeypatch):
     ltgb_001 = con.execute("SELECT liutongguben FROM security_info WHERE symbol='SZ000001'").fetchone()[0]
     con.close()
     assert pytest.approx(ltgb_001, 1e-3) == 120_000_000.0
+
+
+def test_per_symbol_on_demand_state_read(tmp_path, monkeypatch):
+    """测试存在个别停牌标的时，incremental_state 严格按单标的粒度过滤读取，避免全市场误读 12 周期"""
+    db_file = str(tmp_path / "test_per_sym_state.duckdb")
+    _seed_stock_db(db_file, last_date=datetime.date(2026, 12, 7), last_close=10.0, ltgb=100_000_000.0)
+
+    # 模拟 SH600000 长期停牌（日线停在 2026-12-01），导致盘中仍有 needs_daily=True
+    con = duckdb.connect(db_file)
+    con.execute("UPDATE daily_snapshot SET trade_date = '2026-12-01' WHERE symbol = 'SH600000'")
+    con.close()
+
+    d_prev = datetime.date(2026, 12, 7)
+    d_tue = datetime.date(2026, 12, 8)
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 10, 5, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 10, 5, 0))
+
+    mock_fetcher = MagicMock()
+    mock_fetcher.get_latest_market_dates.return_value = (d_prev, d_tue, False)
+    mock_fetcher.fetch_quotes_last_close.return_value = {"SZ000001": 10.0, "SH600000": 10.0}
+    mock_fetcher.fetch_daily_bars.return_value = []
+    mock_fetcher.fetch_minute_bars.side_effect = lambda sym, sec_type, offset=48: (
+        [{"datetime": "2026-12-08 15:00", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "vol": 10000, "amount": 100000}]
+        if sym == "SZ000001"
+        else []
+    )
+    mock_fetcher.fetch_xdxr_events.return_value = []
+
+    updater = DailyUpdater(db_path=db_file, fetcher=mock_fetcher, max_workers=2)
+    captured_intra = {}
+    orig_process = updater.process_symbol
+
+    def spy_process_intra(task, td):
+        captured_intra[task["symbol"]] = set(task["states_dict"].keys())
+        return orig_process(task, td)
+
+    monkeypatch.setattr(updater, "process_symbol", spy_process_intra)
+    # 盘中 15:05 模拟 SZ000001 已走完 Slot 16，验证盘中仅读 4 周期
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 5, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 5, 0))
+    res_intra = updater.run_update(allow_intraday=True)
+    assert res_intra["status"] == "SUCCESS"
+    assert captured_intra["SZ000001"] == set(MINUTE_PERIOD_NAMES)
+    assert captured_intra["SH000001"] == set(MINUTE_PERIOD_NAMES)
+    assert captured_intra["SH600000"] == set(DAILY_PERIOD_NAMES) | set(MINUTE_PERIOD_NAMES)
+
+    # 盘后 15:35：SZ000001 分钟线已达 Slot 16 (仅需日线)，SH600000 仍同时需日线+分钟线
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+    mock_fetcher.get_latest_market_dates.return_value = (d_tue, d_tue, True)
+    mock_fetcher.fetch_daily_bars.side_effect = lambda sym, sec_type, offset=15: (
+        [{"datetime": "2026-12-08", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "vol": 100000, "amount": 1010000}]
+        if sym == "SZ000001"
+        else []
+    )
+    mock_fetcher.fetch_minute_bars.return_value = []
+
+    captured_post = {}
+
+    def spy_process_post(task, td):
+        captured_post[task["symbol"]] = set(task["states_dict"].keys())
+        return orig_process(task, td)
+
+    monkeypatch.setattr(updater, "process_symbol", spy_process_post)
+    res_post = updater.run_update(allow_intraday=False)
+    assert res_post["status"] == "SUCCESS"
+    assert captured_post["SZ000001"] == set(DAILY_PERIOD_NAMES)
+    assert captured_post["SH600000"] == set(DAILY_PERIOD_NAMES) | set(MINUTE_PERIOD_NAMES)
+
+
+def test_cross_process_intraday_xdxr_failure_repaired_postmarket_and_friday_audit(tmp_path, monkeypatch):
+    """测试跨进程（独立 DailyUpdater 实例）下：
+    1) 周一~周四盘中 xdxr 拉取失败写入旧因子，盘后由 quotes 哨兵拦截并兜底补算正确复权因子；
+    2) 周五盘中 xdxr 拉取失败写入旧因子，盘后不依赖内存标记强制全量兜底补算正确复权因子。
+    """
+    # --- 场景 A：周二 (2026-12-08) 跨进程防漏检 ---
+    db_tue = str(tmp_path / "test_cross_proc_tue.duckdb")
+    d_mon = datetime.date(2026, 12, 7)
+    d_tue = datetime.date(2026, 12, 8)
+    _seed_stock_db(db_tue, last_date=d_mon, last_close=10.0, ltgb=100_000_000.0)
+
+    # 进程 1（盘中 10:05）：SZ000001 除权但 fetch_xdxr_events 失败返回 None，SH600000 无除权
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 10, 5, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 10, 5, 0))
+    fetcher_p1 = MagicMock()
+    fetcher_p1.get_latest_market_dates.return_value = (d_mon, d_tue, False)
+    fetcher_p1.fetch_quotes_last_close.return_value = {"SZ000001": 9.5, "SH600000": 10.0}
+    fetcher_p1.fetch_xdxr_events.return_value = None  # 模拟盘中接口失败
+    fetcher_p1.fetch_daily_bars.return_value = []
+    fetcher_p1.fetch_minute_bars.return_value = [
+        {"datetime": "2026-12-08 09:45", "open": 9.5, "high": 9.6, "low": 9.4, "close": 9.5, "vol": 10000, "amount": 95000}
+    ]
+
+    updater_p1 = DailyUpdater(db_path=db_tue, fetcher=fetcher_p1, max_workers=2)
+    res_p1 = updater_p1.run_update(allow_intraday=True)
+    assert res_p1["status"] == "SUCCESS"
+
+    con = duckdb.connect(db_tue, read_only=True)
+    m_adj_p1 = con.execute(
+        "SELECT adj_factor FROM minute_snapshot WHERE symbol='SZ000001' AND trading_date='2026-12-08'"
+    ).fetchone()[0]
+    con.close()
+    assert pytest.approx(m_adj_p1, 1e-6) == 1.0  # 盘中失败导致滞后写入 1.0
+
+    # 进程 2（盘后 15:35，全新 DailyUpdater 实例，_xdxr_failed_intraday 为空）
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+    fetcher_p2 = MagicMock()
+    fetcher_p2.get_latest_market_dates.return_value = (d_tue, d_tue, True)
+    fetcher_p2.fetch_quotes_last_close.return_value = {"SZ000001": 9.5, "SH600000": 10.0}
+    fetcher_p2.fetch_daily_bars.return_value = [
+        {"datetime": "2026-12-08", "open": 9.5, "high": 9.8, "low": 9.4, "close": 9.6, "vol": 200000, "amount": 1920000}
+    ]
+    fetcher_p2.fetch_minute_bars.return_value = []
+    fetcher_p2.fetch_xdxr_events.side_effect = lambda sym: (
+        [{"year": 2026, "month": 12, "day": 8, "category": 1, "fenhong": 5.0, "songzhuangu": 0.0, "peigu": 0.0, "peigujia": 0.0}]
+        if sym == "SZ000001"
+        else []
+    )
+    fetcher_p2.fetch_finance_info.return_value = {"liutongguben": 100_000_000.0}
+
+    updater_p2 = DailyUpdater(db_path=db_tue, fetcher=fetcher_p2, max_workers=2)
+    res_p2 = updater_p2.run_update(allow_intraday=False)
+    assert res_p2["status"] == "SUCCESS"
+    # 关键断言：SZ000001 被 quotes 哨兵拦截并补拉 xdxr，SH600000 经 quotes 确认后免调 xdxr
+    assert [c.args[0] for c in fetcher_p2.fetch_xdxr_events.call_args_list] == ["SZ000001"]
+
+    con = duckdb.connect(db_tue, read_only=True)
+    d_adj_p2 = con.execute(
+        "SELECT adj_factor FROM daily_snapshot WHERE symbol='SZ000001' AND trade_date='2026-12-08'"
+    ).fetchone()[0]
+    sec_adj_p2 = con.execute(
+        "SELECT latest_adj_factor FROM security_info WHERE symbol='SZ000001'"
+    ).fetchone()[0]
+    con.close()
+    assert pytest.approx(d_adj_p2, 1e-6) == 10.0 / 9.5
+    assert pytest.approx(sec_adj_p2, 1e-6) == 10.0 / 9.5
+
+    # --- 场景 B：周五 (2026-12-11) 跨进程兜底审计 ---
+    db_fri = str(tmp_path / "test_cross_proc_fri.duckdb")
+    d_thu = datetime.date(2026, 12, 10)
+    d_fri = datetime.date(2026, 12, 11)
+    _seed_stock_db(db_fri, last_date=d_thu, last_close=10.0, ltgb=100_000_000.0)
+
+    # 进程 1（周五盘中 10:05）：fetch_xdxr_events 失败返回 None
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 11, 10, 5, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 11, 10, 5, 0))
+    fetcher_f1 = MagicMock()
+    fetcher_f1.get_latest_market_dates.return_value = (d_thu, d_fri, False)
+    fetcher_f1.fetch_xdxr_events.return_value = None
+    fetcher_f1.fetch_daily_bars.return_value = []
+    fetcher_f1.fetch_minute_bars.return_value = [
+        {"datetime": "2026-12-11 09:45", "open": 9.5, "high": 9.6, "low": 9.4, "close": 9.5, "vol": 10000, "amount": 95000}
+    ]
+    DailyUpdater(db_path=db_fri, fetcher=fetcher_f1, max_workers=2).run_update(allow_intraday=True)
+
+    # 进程 2（周五盘后 15:35，全新实例）：强制兜底校验 xdxr 并修正日线复权因子
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 11, 15, 35, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 11, 15, 35, 0))
+    fetcher_f2 = MagicMock()
+    fetcher_f2.get_latest_market_dates.return_value = (d_fri, d_fri, True)
+    fetcher_f2.fetch_daily_bars.return_value = [
+        {"datetime": "2026-12-11", "open": 9.5, "high": 9.8, "low": 9.4, "close": 9.6, "vol": 200000, "amount": 1920000}
+    ]
+    fetcher_f2.fetch_minute_bars.return_value = []
+    fetcher_f2.fetch_xdxr_events.side_effect = lambda sym: (
+        [{"year": 2026, "month": 12, "day": 11, "category": 1, "fenhong": 5.0, "songzhuangu": 0.0, "peigu": 0.0, "peigujia": 0.0}]
+        if sym == "SZ000001"
+        else []
+    )
+    fetcher_f2.fetch_finance_info.return_value = {"liutongguben": 100_000_000.0}
+
+    res_f2 = DailyUpdater(db_path=db_fri, fetcher=fetcher_f2, max_workers=2).run_update(allow_intraday=False)
+    assert res_f2["status"] == "SUCCESS"
+    assert fetcher_f2.fetch_quotes_last_close.call_count == 0
+    assert set(c.args[0] for c in fetcher_f2.fetch_xdxr_events.call_args_list) == {"SZ000001", "SH600000"}
+
+    con = duckdb.connect(db_fri, read_only=True)
+    d_adj_f2 = con.execute(
+        "SELECT adj_factor FROM daily_snapshot WHERE symbol='SZ000001' AND trade_date='2026-12-11'"
+    ).fetchone()[0]
+    con.close()
+    assert pytest.approx(d_adj_f2, 1e-6) == 10.0 / 9.5

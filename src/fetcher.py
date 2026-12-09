@@ -32,7 +32,7 @@ def get_cn_now() -> datetime.datetime:
     return datetime.datetime.now(CN_TZ).replace(tzinfo=None)
 
 
-# 实测高可用券商自建主站列表（全量 171 台节点 5 项校验+5 股连发压测优选，跨 9 个 /24 网段，同子网上限 4 台）
+# 实测高可用券商自建主站列表（剔除高抖动慢尾 BGP 节点，保留 12 台跨 8 个 /24 网段优选主站）
 BACKUP_SERVERS: List[Tuple[str, int, str]] = [
     ("139.9.50.246", 7709, "国泰君安-深圳华为云4"),    # 网段 139.9.50 (连发均值 13.5ms)
     ("139.9.43.31", 7709, "国泰君安-深圳华为云3"),     # 网段 139.9.43 (连发均值 14.5ms)
@@ -46,8 +46,6 @@ BACKUP_SERVERS: List[Tuple[str, int, str]] = [
     ("114.28.173.140", 7709, "国泰君安-广东节点4"),    # 网段 114.28.173 (连发均值 34.0ms)
     ("148.70.31.16", 7709, "国泰君安-成都节点2"),      # 网段 148.70.31 (连发均值 37.8ms)
     ("148.70.93.117", 7709, "国泰君安-成都节点1"),     # 网段 148.70.93 (连发均值 38.1ms)
-    ("103.251.85.93", 7709, "国泰君安-多线BGP1"),      # 网段 103.251.85 (连发均值 50.0ms)
-    ("103.251.85.94", 7709, "国泰君安-多线BGP2"),      # 网段 103.251.85 (连发均值 63.7ms)
 ]
 
 # 15分钟线标准槽位时间映射 (1 ~ 16)
@@ -181,14 +179,14 @@ class TdxConnectionPool:
     def probe_and_filter_servers(
         self,
         timeout: float = 1.2,
-        max_active: int = 8,
+        max_active: int = 6,
         max_per_subnet: int = 2,
-        min_active: int = 6,
+        min_active: int = 4,
         max_latency_ratio: float = 2.0,
-        min_latency_cutoff_ms: float = 280.0,
+        min_latency_cutoff_ms: float = 200.0,
     ) -> Dict:
         """并发预检全部候选节点：验证连通性、日线、双市场 15 分钟线、除权、财务与行情快照接口，
-        临时屏蔽异常与慢尾节点，并按 /24 子网配额与延时升序优选前 max_active 台主站（保底 min_active 台）。
+        按纯核心 K 线 RPC 延时（剥离 TCP 握手抖动）剔除异常与慢尾节点，并按 /24 子网配额择优排序。
         """
         t_start = time.perf_counter()
         candidates = list(self._all_servers)
@@ -198,6 +196,7 @@ class TdxConnectionPool:
         def _probe_one(server: Tuple[str, int, str]) -> Dict:
             ip, port, _ = server
             t0 = time.perf_counter()
+            deadline = t0 + max(timeout * 3.0, 3.0)
             api = TdxHq_API(heartbeat=False)
             try:
                 if not api.connect(ip, port, time_out=timeout):
@@ -208,34 +207,48 @@ class TdxConnectionPool:
                         "reason": "connect_fail",
                     }
                 client_sock = getattr(api, "client", None)
-                if client_sock is not None and hasattr(client_sock, "settimeout"):
-                    client_sock.settimeout(timeout)
+
+                def _apply_remaining_timeout() -> None:
+                    rem = deadline - time.perf_counter()
+                    if rem <= 0.05:
+                        raise TimeoutError("probe_deadline_exceeded")
+                    if client_sock is not None and hasattr(client_sock, "settimeout"):
+                        client_sock.settimeout(min(timeout, rem))
+
+                # 仅以 3 次核心 K 线 RPC 耗时衡量节点吞吐，规避 TCP 握手抖动误排慢尾节点
+                t_kline = time.perf_counter()
+                _apply_remaining_timeout()
                 d_bars = api.get_security_bars(4, 0, "000001", 0, 1)
                 if not d_bars:
                     return {
                         "server": server,
                         "ok": False,
-                        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "latency_ms": round((time.perf_counter() - t_kline) * 1000, 1),
                         "reason": "daily_empty",
                     }
+                _apply_remaining_timeout()
                 m_sz = api.get_security_bars(1, 0, "000001", 0, 1)
+                _apply_remaining_timeout()
                 m_sh = api.get_security_bars(1, 1, "600519", 0, 1)
+                kline_latency_ms = round((time.perf_counter() - t_kline) * 1000, 1)
                 if not m_sz or not m_sh:
                     return {
                         "server": server,
                         "ok": False,
-                        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "latency_ms": kline_latency_ms,
                         "reason": "min15_empty",
                     }
+                _apply_remaining_timeout()
                 xdxr = api.get_xdxr_info(0, "000001")
                 if xdxr is None:
                     return {
                         "server": server,
                         "ok": False,
-                        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "latency_ms": kline_latency_ms,
                         "reason": "xdxr_none",
                     }
                 if hasattr(api, "get_finance_info"):
+                    _apply_remaining_timeout()
                     fin = api.get_finance_info(0, "000001")
                     try:
                         fin_ltgb = float(fin.get("liutongguben") or 0) if isinstance(fin, dict) else 0.0
@@ -245,22 +258,23 @@ class TdxConnectionPool:
                         return {
                             "server": server,
                             "ok": False,
-                            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                            "latency_ms": kline_latency_ms,
                             "reason": "finance_invalid",
                         }
                 if hasattr(api, "get_security_quotes"):
+                    _apply_remaining_timeout()
                     quotes = api.get_security_quotes([(0, "000001")])
                     if not quotes or not isinstance(quotes, list):
                         return {
                             "server": server,
                             "ok": False,
-                            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                            "latency_ms": kline_latency_ms,
                             "reason": "quotes_empty",
                         }
                 return {
                     "server": server,
                     "ok": True,
-                    "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "latency_ms": kline_latency_ms,
                     "reason": "ok",
                 }
             except Exception as e:
@@ -294,7 +308,7 @@ class TdxConnectionPool:
             limit_n = max_active if (max_active and max_active > 0) else len(healthy)
             effective_min = min(min_active, limit_n) if (min_active and min_active > 0) else 0
 
-            # 生产节点按延时动态截断慢尾节点，避免高延时边缘节点拖垮全市场并发吞吐
+            # 生产节点按纯 K 线延时动态截断慢尾节点，避免高延时边缘节点拖垮全市场并发吞吐
             if not is_test_pool and max_latency_ratio and max_latency_ratio > 0:
                 fastest_ms = healthy[0]["latency_ms"]
                 cutoff_ms = max(fastest_ms * max_latency_ratio, float(min_latency_cutoff_ms or 0.0))
@@ -482,11 +496,11 @@ class TdxFetcher:
     def refresh_server_pool(
         self,
         timeout: float = 1.2,
-        max_active: int = 8,
+        max_active: int = 6,
         max_per_subnet: int = 2,
-        min_active: int = 6,
+        min_active: int = 4,
         max_latency_ratio: float = 2.0,
-        min_latency_cutoff_ms: float = 280.0,
+        min_latency_cutoff_ms: float = 200.0,
     ) -> Dict:
         """并发预检通达信节点池，临时屏蔽异常与慢尾节点并按 /24 子网配额与延时择优排序"""
         return self.pool.probe_and_filter_servers(
