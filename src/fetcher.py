@@ -13,18 +13,80 @@ src/fetcher.py —— 通达信 (TDX) 高可用行情与除权数据采集器
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 from datetime import timezone, timedelta
+import json
 import logging
 import math
+import os
+import struct
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 from pytdx.hq import TdxHq_API
+from pytdx.parser import get_index_bars as _pytdx_index_bars
+from pytdx.parser import get_security_bars as _pytdx_sec_bars
+from pytdx.parser import setup_commands as _pytdx_setup_cmds
 
 logger = logging.getLogger("fetcher")
 
 CN_TZ = timezone(timedelta(hours=8))
+
+# 通达信 2026-09 新版 7709 协议适配常量（兼容新/旧券商主站及官方主站）
+TDX_PROTOCOL_2026_VERSION_FLAG = 0x01007B18
+TDX_PROTOCOL_2026_SETUP3_HEX = (
+    "0c031899000120002000db0f7464786c6576656c"
+    "000000295cf740110000000000000000000000000005"
+)
+_TDX_PROTOCOL_2026_PATCHED = False
+
+
+def apply_tdx_protocol_2026_patch() -> None:
+    """幂等适配通达信 2026-09 新版 7709 握手与 K 线版本标识，解决旧 pytdx 请求被主站返回 2B 空包拒答问题。"""
+    global _TDX_PROTOCOL_2026_PATCHED
+    if _TDX_PROTOCOL_2026_PATCHED:
+        return
+
+    setup3_bytes = bytes.fromhex(TDX_PROTOCOL_2026_SETUP3_HEX)
+
+    def _patched_setup3(self):
+        self.send_pkg = bytearray(setup3_bytes)
+
+    def _patched_bars_set_params(self, category, market, code, start, count):
+        if isinstance(code, str):
+            code = code.encode("utf-8")
+        self.category = category
+        self.send_pkg = struct.pack(
+            "<HIHHHH6sHHHHIIH",
+            0x10C,
+            TDX_PROTOCOL_2026_VERSION_FLAG,
+            0x1C,
+            0x1C,
+            0x052D,
+            market,
+            code,
+            category,
+            1,
+            start,
+            count,
+            0,
+            0,
+            0,
+        )
+
+    _pytdx_setup_cmds.SetupCmd3.setup = _patched_setup3
+    _pytdx_sec_bars.GetSecurityBarsCmd.setParams = _patched_bars_set_params
+    _pytdx_index_bars.GetIndexBarsCmd.setParams = _patched_bars_set_params
+    _TDX_PROTOCOL_2026_PATCHED = True
+
+
+apply_tdx_protocol_2026_patch()
+
+DEFAULT_SERVERS_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "config",
+    "tdx_servers.json",
+)
 
 
 def get_cn_now() -> datetime.datetime:
@@ -122,14 +184,81 @@ def parse_symbol(symbol: str) -> Tuple[int, str, bool]:
             return 0, s, False
 
 
+def load_external_servers(
+    config_path: Optional[str] = None,
+) -> List[Tuple[str, int, str]]:
+    """从可选外部 JSON 配置文件加载额外通达信主站节点（实现免改代码热增补）。
+    支持格式：[["ip", 7709, "name"], ...] 或 [{"host": "ip", "port": 7709, "name": "name"}, ...]。
+    """
+    path = config_path or DEFAULT_SERVERS_CONFIG_PATH
+    if not path or not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        logger.warning(f"读取外部节点配置失败 ({path}): {e}")
+        return []
+
+    items = raw.get("servers", []) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+
+    parsed: List[Tuple[str, int, str]] = []
+    seen = set()
+    for item in items:
+        ip = None
+        port = 7709
+        name = ""
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            ip = str(item[0]).strip()
+            try:
+                port = int(item[1])
+            except (TypeError, ValueError):
+                continue
+            name = str(item[2]).strip() if len(item) >= 3 and item[2] else f"自定义-{ip}"
+        elif isinstance(item, dict):
+            ip = str(item.get("host") or item.get("ip") or "").strip()
+            try:
+                port = int(item.get("port") or 7709)
+            except (TypeError, ValueError):
+                continue
+            name = str(item.get("name") or f"自定义-{ip}").strip()
+        if ip and port > 0 and (ip, port) not in seen:
+            seen.add((ip, port))
+            parsed.append((ip, port, name))
+    return parsed
+
+
+def merge_server_lists(
+    primary: List[Tuple[str, int, str]],
+    secondary: List[Tuple[str, int, str]],
+) -> List[Tuple[str, int, str]]:
+    """按 (ip, port) 去重合并节点列表，primary 优先。"""
+    merged: List[Tuple[str, int, str]] = []
+    seen = set()
+    for srv in list(primary) + list(secondary):
+        key = (srv[0], int(srv[1]))
+        if key not in seen:
+            seen.add(key)
+            merged.append((srv[0], int(srv[1]), srv[2]))
+    return merged
+
+
 class TdxConnectionPool:
     """管理与通达信服务器的连接池与故障切换"""
 
     _instance = None
     _lock = threading.Lock()
 
-    def __init__(self, servers=None):
-        self._all_servers: List[Tuple[str, int, str]] = list(servers or BACKUP_SERVERS)
+    def __init__(self, servers=None, config_path: Optional[str] = None):
+        self._custom_servers = servers is not None
+        self._config_path = config_path
+        if servers is not None:
+            self._all_servers: List[Tuple[str, int, str]] = list(servers)
+        else:
+            ext_servers = load_external_servers(self._config_path)
+            self._all_servers = merge_server_lists(ext_servers, BACKUP_SERVERS)
         self.servers: List[Tuple[str, int, str]] = list(self._all_servers)
         self._local = threading.local()
         self._pool_epoch = 0
@@ -189,6 +318,9 @@ class TdxConnectionPool:
         按纯核心 K 线 RPC 延时（剥离 TCP 握手抖动）剔除异常与慢尾节点，并按 /24 子网配额择优排序。
         """
         t_start = time.perf_counter()
+        if not self._custom_servers:
+            ext_servers = load_external_servers(self._config_path)
+            self._all_servers = merge_server_lists(ext_servers, BACKUP_SERVERS)
         candidates = list(self._all_servers)
         if not candidates:
             return {"elapsed": 0.0, "active": [], "blocked": [], "fallback": False}
@@ -291,7 +423,7 @@ class TdxConnectionPool:
                     pass
 
         results = []
-        with ThreadPoolExecutor(max_workers=len(candidates)) as executor:
+        with ThreadPoolExecutor(max_workers=min(len(candidates), 48)) as executor:
             futures = {executor.submit(_probe_one, srv): srv for srv in candidates}
             for fut in as_completed(futures):
                 results.append(fut.result())
@@ -404,6 +536,12 @@ class TdxConnectionPool:
                     f"{r['server'][2]}[{r['reason']}]" for r in blocked
                 )
                 logger.info(f"本轮屏蔽 {len(blocked)} 台异常节点: {blocked_desc}")
+            is_test_pool = all(self._is_test_ip(srv[0]) for srv in candidates)
+            if not is_test_pool and len(selected) <= 2:
+                logger.warning(
+                    f"通达信可用节点数偏低 ({len(selected)}/{len(candidates)} 台)，存在单点退化风险！"
+                    f"建议运行 python scripts/probe_tdx_servers.py --write 探测并更新 config/tdx_servers.json"
+                )
 
         return {
             "elapsed": elapsed,

@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
+<title>A_DB 数据库使用与架构说明手册</title>
+<style>
+  :root {
+    --bg: #f3f6fa;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --subtle: #64748b;
+    --line: #e2e8f0;
+    --navy: #0f2744;
+    --navy-2: #1e3a5f;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --gold: #d97706;
+    --gold-soft: #fffbeb;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --code-bg: #0f172a;
+    --code-fg: #e2e8f0;
+    --radius: 14px;
+    --shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    font-size: 15.5px;
+    line-height: 1.68;
+    -webkit-font-smoothing: antialiased;
+    word-break: break-word;
+  }
+  .container {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 0 12px 48px;
+  }
+  /* Hero */
+  .hero {
+    background: linear-gradient(135deg, #0b1b32 0%, #163358 55%, #1d4e89 100%);
+    color: #fff;
+    padding: 26px 18px 22px;
+    border-radius: 0 0 20px 20px;
+    box-shadow: 0 6px 20px rgba(15, 39, 68, 0.22);
+    margin-bottom: 16px;
+  }
+  .hero-badge {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.2);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    margin-bottom: 10px;
+  }
+  .hero h1 {
+    margin: 0 0 8px;
+    font-size: 22px;
+    line-height: 1.3;
+    font-weight: 700;
+  }
+  .hero p {
+    margin: 0 0 14px;
+    font-size: 14px;
+    color: #cbd5e1;
+    line-height: 1.6;
+  }
+  .hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12.5px;
+    color: #e2e8f0;
+  }
+  .hero-meta span {
+    background: rgba(255, 255, 255, 0.1);
+    padding: 4px 10px;
+    border-radius: 8px;
+  }
+  /* Nav pills (pure anchor links, WeChat safe) */
+  .nav-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 16px;
+  }
+  .nav-pills a {
+    text-decoration: none;
+    color: var(--navy);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  /* KPI grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  @media (min-width: 560px) {
+    .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: var(--shadow);
+  }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--subtle);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--navy);
+    line-height: 1.25;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 3px;
+  }
+  /* Section card */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 16px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .sec-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--navy);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 17.5px;
+    color: var(--navy);
+    line-height: 1.3;
+  }
+  .lead {
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    background: var(--accent-soft);
+    border-left: 4px solid var(--accent);
+    border-radius: 0 8px 8px 0;
+    font-size: 14.5px;
+    color: #1e3a8a;
+  }
+  .callout {
+    margin: 12px 0;
+    padding: 11px 13px;
+    border-radius: 10px;
+    font-size: 14px;
+  }
+  .callout-warn {
+    background: var(--gold-soft);
+    border: 1px solid #fde68a;
+    color: #78350f;
+  }
+  .callout-danger {
+    background: var(--red-soft);
+    border: 1px solid #fecaca;
+    color: #7f1d1d;
+  }
+  .callout-ok {
+    background: var(--green-soft);
+    border: 1px solid #a7f3d0;
+    color: #065f46;
+  }
+  .callout strong { font-weight: 700; }
+  /* SVG Diagram box */
+  .svg-box {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fcfdff;
+    padding: 10px 8px;
+    margin: 10px 0 6px;
+  }
+  .svg-box svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-width: 580px;
+  }
+  .svg-hint {
+    font-size: 12px;
+    color: var(--subtle);
+    text-align: center;
+    margin: 4px 0 12px;
+  }
+  /* Tables */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    margin: 10px 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    min-width: 480px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  th {
+    background: #f1f5f9;
+    color: var(--navy);
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+  /* Badges */
+  .tag {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .tag-blue { background: #dbeafe; color: #1d4ed8; }
+  .tag-green { background: #d1fae5; color: #047857; }
+  .tag-gold { background: #fef3c7; color: #b45309; }
+  .tag-red { background: #fee2e2; color: #b91c1c; }
+  .tag-gray { background: #e2e8f0; color: #334155; }
+  /* Details */
+  details {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    margin: 10px 0;
+    background: #fafcff;
+    overflow: hidden;
+  }
+  summary {
+    cursor: pointer;
+    padding: 11px 14px;
+    font-weight: 700;
+    font-size: 14.5px;
+    color: var(--navy);
+    background: #f8fafc;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after {
+    content: "展开 ▾";
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  details[open] summary {
+    border-bottom: 1px solid var(--line);
+    background: #eff6ff;
+  }
+  details[open] summary::after { content: "收起 ▴"; }
+  .details-body {
+    padding: 12px 14px;
+    font-size: 14px;
+  }
+  /* Code */
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-size: 13px;
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1.5px 5px;
+    border-radius: 5px;
+  }
+  pre {
+    margin: 10px 0;
+    padding: 12px 13px;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    border-radius: 10px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    font-size: 12.8px;
+    line-height: 1.55;
+  }
+  pre code {
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    font-size: inherit;
+  }
+  ul, ol {
+    margin: 8px 0;
+    padding-left: 20px;
+  }
+  li { margin: 5px 0; }
+  .formula-box {
+    background: #f8fafc;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin: 10px 0;
+    font-size: 14px;
+  }
+  .formula-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 0;
+    border-bottom: 1px dashed #e2e8f0;
+  }
+  .formula-row:last-child { border-bottom: none; }
+  .footer {
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--subtle);
+    margin-top: 24px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <!-- HERO -->
+  <header class="hero">
+    <div class="hero-badge">A_DB · DUCKDB 多周期量化时序库</div>
+    <h1>A_DB 数据库说明手册</h1>
+    <p>沪深全市场 5,342 只标的、12 周期（15m ~ 128d）Rule A 动态快照库。单文件离线存储，支持盘中 15 分钟自动增量与盘后 15:32 精准收口。</p>
+    <div class="hero-meta">
+      <span>物理路径：D:\DB\A_DB.duckdb</span>
+      <span>引擎：DuckDB 1.5.5 + Numba JIT</span>
+      <span>数据截至：2026-12-23</span>
+    </div>
+  </header>
+
+  <!-- QUICK NAV -->
+  <nav class="nav-pills" aria-label="章节导航">
+    <a href="#s1">架构数据流</a>
+    <a href="#s2">库表结构图</a>
+    <a href="#s3">数据字典</a>
+    <a href="#s4">Rule A 与前复权</a>
+    <a href="#s5">自动更新与运维</a>
+    <a href="#s6">实战 SQL</a>
+  </nav>
+
+  <!-- KPI SUMMARY -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">单文件体积</div>
+      <div class="kpi-val">22.55 GB</div>
+      <div class="kpi-sub">DuckDB 列式压缩</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">覆盖标的</div>
+      <div class="kpi-val">5,342 只</div>
+      <div class="kpi-sub">5,235 股 + 107 指数</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">日线快照</div>
+      <div class="kpi-val">1,753.6 万</div>
+      <div class="kpi-sub">1990-12 起 · 76 列</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">15m 分钟快照</div>
+      <div class="kpi-val">4,532.2 万</div>
+      <div class="kpi-sub">2024-10 起 · 44 列</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">平铺周期</div>
+      <div class="kpi-val">12 周期</div>
+      <div class="kpi-sub">4 分钟级 + 8 日线级</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">增量状态锚点</div>
+      <div class="kpi-val">64,104 行</div>
+      <div class="kpi-sub">5,342 × 12 零漂移</div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: SYSTEM ARCHITECTURE -->
+  <section id="s1" class="card">
+    <div class="sec-head">
+      <span class="sec-num">1</span>
+      <h2>系统架构与数据流向图</h2>
+    </div>
+    <div class="lead">
+      <strong>核心思路：</strong>采集、计算、落盘三段解耦——盘中 16 次只追加 15m 分钟线（不碰日线），盘后 15:32 一次合入完整日线与复权/股本校准，下游策略通过只读连接毫秒级取数。
+    </div>
+
+    <div class="svg-box">
+      <svg viewBox="0 0 740 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A_DB 系统架构与数据流图">
+        <defs>
+          <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+          </marker>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+          </marker>
+          <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+          </marker>
+          <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+          </marker>
+        </defs>
+
+        <!-- Layer backgrounds -->
+        <rect x="10" y="10" width="720" height="72" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+        <text x="22" y="29" font-size="11" font-weight="700" fill="#1d4ed8">① 行情与配置源层</text>
+
+        <rect x="10" y="96" width="720" height="122" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+        <text x="22" y="115" font-size="11" font-weight="700" fill="#334155">② 采集与增量计算引擎层（Windows 计划任务 + SingleInstanceLock 互斥锁）</text>
+
+        <rect x="10" y="232" width="720" height="106" rx="10" fill="#fffbeb" stroke="#fde68a"/>
+        <text x="22" y="251" font-size="11" font-weight="700" fill="#b45309">③ DuckDB 存储层（D:\DB\A_DB.duckdb · 22.55 GB 单文件）</text>
+
+        <rect x="10" y="352" width="720" height="68" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
+        <text x="22" y="371" font-size="11" font-weight="700" fill="#047857">④ 下游量化只读消费层（read_only=True 并发查询）</text>
+
+        <!-- Layer 1 boxes -->
+        <rect x="30" y="36" width="235" height="36" rx="7" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="147" y="52" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">通达信券商主站集群 (7709)</text>
+        <text x="147" y="66" text-anchor="middle" font-size="10.5" fill="#475569">日线 / 15m / 除权 xdxr / 财务 / 快照</text>
+
+        <rect x="295" y="36" width="205" height="36" rx="7" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="397" y="52" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">config/tdx_servers.json</text>
+        <text x="397" y="66" text-anchor="middle" font-size="10.5" fill="#475569">外部热配置 + probe_tdx_servers.py</text>
+
+        <rect x="525" y="36" width="185" height="36" rx="7" fill="#ffffff" stroke="#64748b" stroke-width="1.2" stroke-dasharray="4 3"/>
+        <text x="617" y="52" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">sync_security_info.py</text>
+        <text x="617" y="66" text-anchor="middle" font-size="10.5" fill="#475569">按需同步新股 / ST更名 / 退市</text>
+
+        <!-- Layer 2 boxes -->
+        <rect x="30" y="126" width="195" height="78" rx="8" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.5"/>
+        <text x="127" y="146" text-anchor="middle" font-size="13" font-weight="700" fill="#0f2744">src/fetcher.py</text>
+        <text x="127" y="163" text-anchor="middle" font-size="10.5" fill="#475569">6项接口预检 · 慢尾截断</text>
+        <text x="127" y="178" text-anchor="middle" font-size="10.5" fill="#475569">动态熔断 · 低水位告警</text>
+        <text x="127" y="193" text-anchor="middle" font-size="10.5" fill="#2563eb">批量 quotes 昨收预筛</text>
+
+        <rect x="265" y="126" width="215" height="78" rx="8" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.5"/>
+        <text x="372" y="146" text-anchor="middle" font-size="13" font-weight="700" fill="#0f2744">src/updater.py</text>
+        <text x="372" y="163" text-anchor="middle" font-size="10.5" fill="#475569">32线程流式并发 · 按标的读状态</text>
+        <text x="372" y="178" text-anchor="middle" font-size="10.5" fill="#475569">周1~4 预筛剪枝 · 周5 全量审计</text>
+        <text x="372" y="193" text-anchor="middle" font-size="10.5" fill="#d97706">BY NAME 原子事务 + 失败追踪</text>
+
+        <rect x="520" y="126" width="190" height="78" rx="8" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.5"/>
+        <text x="615" y="146" text-anchor="middle" font-size="13" font-weight="700" fill="#0f2744">src/kdj_engine.py</text>
+        <text x="615" y="163" text-anchor="middle" font-size="10.5" fill="#475569">Numba JIT (cache=True)</text>
+        <text x="615" y="178" text-anchor="middle" font-size="10.5" fill="#475569">Rule A 12周期平滑递推</text>
+        <text x="615" y="193" text-anchor="middle" font-size="10.5" fill="#059669">turn10 换手 + 状态序列化</text>
+
+        <!-- Layer 3 boxes -->
+        <rect x="30" y="262" width="130" height="62" rx="7" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+        <text x="95" y="282" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">security_info</text>
+        <text x="95" y="298" text-anchor="middle" font-size="10" fill="#475569">5,342 行 · 11 列</text>
+        <text x="95" y="313" text-anchor="middle" font-size="10" fill="#b45309">复权因子 / 流通股本</text>
+
+        <rect x="172" y="262" width="128" height="62" rx="7" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+        <text x="236" y="282" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">daily_snapshot</text>
+        <text x="236" y="298" text-anchor="middle" font-size="10" fill="#475569">1,753.6万行 · 76列</text>
+        <text x="236" y="313" text-anchor="middle" font-size="10" fill="#b45309">1d~128d + turn10</text>
+
+        <rect x="312" y="262" width="134" height="62" rx="7" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+        <text x="379" y="282" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">minute_snapshot</text>
+        <text x="379" y="298" text-anchor="middle" font-size="10" fill="#475569">4,532.2万行 · 44列</text>
+        <text x="379" y="313" text-anchor="middle" font-size="10" fill="#b45309">15m~120m (16槽位)</text>
+
+        <rect x="458" y="262" width="132" height="62" rx="7" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+        <text x="524" y="282" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">incremental_state</text>
+        <text x="524" y="298" text-anchor="middle" font-size="10" fill="#475569">64,104 行 · 15 列</text>
+        <text x="524" y="313" text-anchor="middle" font-size="10" fill="#b45309">104桶极值 + 锚点</text>
+
+        <rect x="602" y="262" width="114" height="62" rx="7" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+        <text x="659" y="281" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">前复权视图</text>
+        <text x="659" y="297" text-anchor="middle" font-size="10" fill="#78350f">v_daily_qfq (81)</text>
+        <text x="659" y="312" text-anchor="middle" font-size="10" fill="#78350f">v_minute_qfq (48)</text>
+
+        <!-- Layer 4 boxes -->
+        <rect x="55" y="378" width="285" height="32" rx="7" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+        <text x="197" y="398" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">D:\A_Quant（V20 实时监控 / 回测 / TDX 桥接）</text>
+
+        <rect x="395" y="378" width="290" height="32" rx="7" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+        <text x="540" y="398" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">D:\stock-filter（DUOPRO / MDUOLJ 多周期选股）</text>
+
+        <!-- Arrows -->
+        <line x1="127" y1="72" x2="127" y2="124" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+        <path d="M 397 72 L 397 86 L 175 86 L 175 124" fill="none" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+        <line x1="225" y1="165" x2="262" y2="165" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-dark)"/>
+        <line x1="480" y1="154" x2="517" y2="154" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-dark)"/>
+        <line x1="520" y1="178" x2="483" y2="178" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-dark)"/>
+        <line x1="372" y1="204" x2="372" y2="259" stroke="#d97706" stroke-width="2" marker-end="url(#arr-gold)"/>
+        <path d="M 524 262 L 524 218 L 415 218 L 415 206" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-dark)"/>
+        <line x1="236" y1="324" x2="197" y2="375" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)"/>
+        <line x1="659" y1="324" x2="540" y2="375" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)"/>
+        <line x1="379" y1="324" x2="510" y2="375" stroke="#059669" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arr-green)"/>
+      </svg>
+    </div>
+    <div class="svg-hint">提示：手机竖屏下可左右滑动查看高清矢量架构图</div>
+  </section>
+
+  <!-- SECTION 2: DATABASE ER DIAGRAM -->
+  <section id="s2" class="card">
+    <div class="sec-head">
+      <span class="sec-num">2</span>
+      <h2>数据库表与视图结构图（ER 关系）</h2>
+    </div>
+    <div class="lead">
+      <strong>设计原则：</strong>全库仅 5 张物理表 + 2 个前复权视图，所有表均以统一代码 <code>symbol</code>（如 <code>SH600000</code>、<code>SZ000001</code>、<code>TDX880301</code>）作为核心逻辑关联键。
+    </div>
+
+    <div class="svg-box">
+      <svg viewBox="0 0 740 495" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A_DB 数据库表与视图 ER 结构图">
+        <defs>
+          <marker id="er-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+          </marker>
+          <marker id="er-view" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+          </marker>
+        </defs>
+
+        <!-- Center master table: security_info -->
+        <rect x="245" y="16" width="250" height="148" rx="9" fill="#ffffff" stroke="#0f2744" stroke-width="2"/>
+        <rect x="245" y="16" width="250" height="30" rx="9" fill="#0f2744"/>
+        <rect x="245" y="34" width="250" height="12" fill="#0f2744"/>
+        <text x="370" y="36" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">security_info（标的字典 · 主表）</text>
+        <text x="257" y="63" font-size="11.5" font-weight="700" fill="#b45309">PK  symbol  VARCHAR</text>
+        <text x="257" y="80" font-size="11" fill="#334155">IDX code  VARCHAR (6位纯数字)</text>
+        <text x="257" y="96" font-size="11" fill="#334155">name, sec_type, exchange, board</text>
+        <text x="257" y="112" font-size="11" fill="#334155">list_date, delist_date  DATE</text>
+        <text x="257" y="128" font-size="11" font-weight="700" fill="#1d4ed8">latest_adj_factor, liutongguben</text>
+        <text x="257" y="144" font-size="10.5" fill="#64748b">updated_at · 5,342 行 · 11 列</text>
+
+        <!-- Left top: corporate_action -->
+        <rect x="16" y="42" width="195" height="114" rx="8" fill="#ffffff" stroke="#475569" stroke-width="1.5"/>
+        <rect x="16" y="42" width="195" height="26" rx="8" fill="#334155"/>
+        <rect x="16" y="58" width="195" height="10" fill="#334155"/>
+        <text x="113" y="60" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">corporate_action</text>
+        <text x="26" y="84" font-size="11" font-weight="700" fill="#b45309">PK (symbol, event_date, category)</text>
+        <text x="26" y="101" font-size="10.8" fill="#334155">cash_dividend / bonus_share</text>
+        <text x="26" y="117" font-size="10.8" fill="#334155">rights_share / rights_price</text>
+        <text x="26" y="135" font-size="10.5" fill="#64748b">179,557 行 · 7 列</text>
+
+        <!-- Right top: incremental_state -->
+        <rect x="529" y="42" width="195" height="114" rx="8" fill="#ffffff" stroke="#475569" stroke-width="1.5"/>
+        <rect x="529" y="42" width="195" height="26" rx="8" fill="#334155"/>
+        <rect x="529" y="58" width="195" height="10" fill="#334155"/>
+        <text x="626" y="60" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">incremental_state</text>
+        <text x="539" y="84" font-size="11" font-weight="700" fill="#b45309">PK (symbol, period)</text>
+        <text x="539" y="101" font-size="10.8" fill="#334155">closed_highs/lows_adj (JSON)</text>
+        <text x="539" y="117" font-size="10.8" fill="#334155">sk/sd/mk/md_closed, bar_count</text>
+        <text x="539" y="135" font-size="10.5" fill="#64748b">64,104 行 (×12周期) · 15 列</text>
+
+        <!-- Mid left: daily_snapshot -->
+        <rect x="30" y="218" width="315" height="128" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+        <rect x="30" y="218" width="315" height="28" rx="8" fill="#1d4ed8"/>
+        <rect x="30" y="236" width="315" height="10" fill="#1d4ed8"/>
+        <text x="187" y="237" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ffffff">daily_snapshot（日线多周期快照 · 76列）</text>
+        <text x="42" y="263" font-size="11.2" font-weight="700" fill="#b45309">PK  (symbol, trade_date)</text>
+        <text x="42" y="280" font-size="11" fill="#334155">基础12列: code, bar_seq, OHLC(原始), vol, amt,</text>
+        <text x="42" y="296" font-size="11" fill="#334155">          adj_factor(永久锁定), turn10(10日换手)</text>
+        <text x="42" y="313" font-size="11" fill="#1e3a8a">指标64列: 1d / 2d / 4d / 8d / 16d / 32d / 64d / 128d</text>
+        <text x="42" y="330" font-size="10.5" fill="#64748b">17,535,624 行 · 1990-12-19 ~ 2026-12-23</text>
+
+        <!-- Mid right: minute_snapshot -->
+        <rect x="395" y="218" width="315" height="128" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+        <rect x="395" y="218" width="315" height="28" rx="8" fill="#1d4ed8"/>
+        <rect x="395" y="236" width="315" height="10" fill="#1d4ed8"/>
+        <text x="552" y="237" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ffffff">minute_snapshot（15m多周期快照 · 44列）</text>
+        <text x="407" y="263" font-size="11.2" font-weight="700" fill="#b45309">PK  (symbol, bar_end)</text>
+        <text x="407" y="280" font-size="11" fill="#334155">基础12列: code, trading_date, slot_seq (1~16),</text>
+        <text x="407" y="296" font-size="11" fill="#334155">          OHLC(原始), vol, amt, adj_factor</text>
+        <text x="407" y="313" font-size="11" fill="#1e3a8a">指标32列: 15m / 30m / 60m / 120m (每周期8列)</text>
+        <text x="407" y="330" font-size="10.5" fill="#64748b">45,321,796 行 · 2024-10-08 ~ 2026-12-23 15:00</text>
+
+        <!-- Bottom views -->
+        <rect x="30" y="396" width="315" height="82" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.8" stroke-dasharray="6 3"/>
+        <text x="187" y="418" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">VIEW: v_daily_qfq（推荐日线查询入口 · 81列）</text>
+        <text x="44" y="438" font-size="11" fill="#047857">daily_snapshot JOIN security_info ON symbol</text>
+        <text x="44" y="455" font-size="11" fill="#334155">动态派生: open/high/low/close_qfq (+4列)</text>
+        <text x="44" y="470" font-size="11" fill="#334155">并透出: liutongguben (+1列) + 完整 64 项指标</text>
+
+        <rect x="395" y="396" width="315" height="82" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.8" stroke-dasharray="6 3"/>
+        <text x="552" y="418" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">VIEW: v_minute_qfq（推荐分钟查询入口 · 48列）</text>
+        <text x="409" y="438" font-size="11" fill="#047857">minute_snapshot JOIN security_info ON symbol</text>
+        <text x="409" y="455" font-size="11" fill="#334155">动态派生: open/high/low/close_qfq (+4列)</text>
+        <text x="409" y="470" font-size="11" fill="#334155">保留: slot_seq (1~16) + 完整 32 项分钟指标</text>
+
+        <!-- Relations -->
+        <line x1="245" y1="95" x2="213" y2="95" stroke="#475569" stroke-width="1.5" marker-end="url(#er-arrow)"/>
+        <text x="229" y="88" text-anchor="middle" font-size="10" fill="#475569">1:N</text>
+
+        <line x1="495" y1="95" x2="527" y2="95" stroke="#475569" stroke-width="1.5" marker-end="url(#er-arrow)"/>
+        <text x="511" y="88" text-anchor="middle" font-size="10" fill="#475569">1:12</text>
+
+        <path d="M 310 164 L 310 190 L 187 190 L 187 215" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#er-arrow)"/>
+        <text x="242" y="185" font-size="10" fill="#475569">1:N (symbol)</text>
+
+        <path d="M 430 164 L 430 190 L 552 190 L 552 215" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#er-arrow)"/>
+        <text x="458" y="185" font-size="10" fill="#475569">1:N (symbol)</text>
+
+        <!-- View projection arrows -->
+        <line x1="187" y1="346" x2="187" y2="393" stroke="#059669" stroke-width="1.8" marker-end="url(#er-view)"/>
+        <line x1="552" y1="346" x2="552" y2="393" stroke="#059669" stroke-width="1.8" marker-end="url(#er-view)"/>
+        <path d="M 370 164 L 370 370 L 235 370 L 235 393" fill="none" stroke="#059669" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#er-view)"/>
+        <path d="M 370 370 L 505 370 L 505 393" fill="none" stroke="#059669" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#er-view)"/>
+        <text x="370" y="364" text-anchor="middle" font-size="10" font-weight="700" fill="#047857">JOIN latest_adj_factor</text>
+      </svg>
+    </div>
+    <div class="svg-hint">虚线绿色框为逻辑视图，不占额外磁盘空间，查询时实时计算前复权价</div>
+  </section>
+
+  <!-- SECTION 3: DATA DICTIONARY -->
+  <section id="s3" class="card">
+    <div class="sec-head">
+      <span class="sec-num">3</span>
+      <h2>核心表与视图速查字典</h2>
+    </div>
+    <div class="lead">
+      <strong>选表口诀：</strong>日常选股与回测看价格优先查 <code>v_daily_qfq</code> / <code>v_minute_qfq</code>；只筛指标不看价格可直接查物理表 <code>daily_snapshot</code> / <code>minute_snapshot</code> 跳过 JOIN 更快。
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>对象名</th>
+            <th>类型</th>
+            <th>主键</th>
+            <th>规模（截至 12-23）</th>
+            <th>一句话用途</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>v_daily_qfq</code></td>
+            <td><span class="tag tag-green">VIEW 推荐</span></td>
+            <td><code>(symbol, trade_date)</code></td>
+            <td>1,753.6 万行 · 81 列</td>
+            <td>日线前复权价 + <code>turn10</code> + 流通股本 + 8 周期指标</td>
+          </tr>
+          <tr>
+            <td><code>v_minute_qfq</code></td>
+            <td><span class="tag tag-green">VIEW 推荐</span></td>
+            <td><code>(symbol, bar_end)</code></td>
+            <td>4,532.2 万行 · 48 列</td>
+            <td>15m 前复权价 + <code>slot_seq</code> + 4 周期分钟指标</td>
+          </tr>
+          <tr>
+            <td><code>security_info</code></td>
+            <td><span class="tag tag-blue">TABLE</span></td>
+            <td><code>symbol</code></td>
+            <td>5,342 行 · 11 列</td>
+            <td>沪深个股与指数主表、最新复权因子与流通股本</td>
+          </tr>
+          <tr>
+            <td><code>daily_snapshot</code></td>
+            <td><span class="tag tag-blue">TABLE</span></td>
+            <td><code>(symbol, trade_date)</code></td>
+            <td>1,753.6 万行 · 76 列</td>
+            <td>原始不复权日线 + <code>1d~128d</code> 64 列指标</td>
+          </tr>
+          <tr>
+            <td><code>minute_snapshot</code></td>
+            <td><span class="tag tag-blue">TABLE</span></td>
+            <td><code>(symbol, bar_end)</code></td>
+            <td>4,532.2 万行 · 44 列</td>
+            <td>2024-10 起原始 15m 线 + <code>15m~120m</code> 32 列指标</td>
+          </tr>
+          <tr>
+            <td><code>incremental_state</code></td>
+            <td><span class="tag tag-gold">STATE</span></td>
+            <td><code>(symbol, period)</code></td>
+            <td>64,104 行 · 15 列</td>
+            <td>每标 12 周期已闭合桶极值窗口与 KDJ 递推锚点</td>
+          </tr>
+          <tr>
+            <td><code>corporate_action</code></td>
+            <td><span class="tag tag-gray">EVENT</span></td>
+            <td><code>(symbol, event_date, category)</code></td>
+            <td>179,557 行 · 7 列</td>
+            <td>历史及增量除权除息、送转配股事件台账</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <details>
+      <summary>展开查看：security_info 标的构成与字段明细（11 列）</summary>
+      <div class="details-body">
+        <p style="margin-top:0;">覆盖沪深主板（<code>MAIN</code>）、科创板（<code>STAR</code>）、创业板（<code>CHINEXT</code>）、宽基指数（<code>INDEX</code>）与通达信一/二级行业指数（<code>INDUSTRY_L1 / INDUSTRY_L2</code>），<strong>不含北交所（BJ=0）</strong>。</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>字段名</th><th>类型</th><th>说明与取值</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>symbol</code></td><td>VARCHAR (PK)</td><td>统一代码：<code>SH600000</code> / <code>SZ000001</code> / <code>TDX880301</code></td></tr>
+              <tr><td><code>code</code></td><td>VARCHAR (IDX)</td><td>6 位纯数字代码（建有二级索引 <code>idx_security_code</code>）</td></tr>
+              <tr><td><code>name</code></td><td>VARCHAR</td><td>证券简称（自动清洗临时 <code>XD/XR/DR</code> 前缀）</td></tr>
+              <tr><td><code>sec_type</code></td><td>VARCHAR</td><td><code>STOCK</code> (5,235) / <code>BROAD_INDEX</code> (8) / <code>INDUSTRY_INDEX</code> (99)</td></tr>
+              <tr><td><code>exchange</code></td><td>VARCHAR</td><td><code>SSE</code> / <code>SZSE</code> / <code>TDX</code></td></tr>
+              <tr><td><code>board</code></td><td>VARCHAR</td><td><code>MAIN</code> / <code>STAR</code> / <code>CHINEXT</code> / <code>INDEX</code> / <code>INDUSTRY_L1</code> / <code>INDUSTRY_L2</code></td></tr>
+              <tr><td><code>list_date</code> / <code>delist_date</code></td><td>DATE</td><td>上市日 / 退市日（退市后自动跳过每日拉取）</td></tr>
+              <tr><td><code>latest_adj_factor</code></td><td>DOUBLE</td><td>最新累积复权因子（视图前复权分母）</td></tr>
+              <tr><td><code>liutongguben</code></td><td>DOUBLE</td><td>最新流通股本（单位：<strong>股</strong>，指数为 NULL）</td></tr>
+              <tr><td><code>updated_at</code></td><td>TIMESTAMP</td><td>最后更新时间戳</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    <details>
+      <summary>展开查看：daily_snapshot &amp; minute_snapshot 字段明细</summary>
+      <div class="details-body">
+        <p style="margin-top:0;"><strong>日线表（76 列）前 12 列：</strong><code>symbol, code, trade_date, bar_seq, open, high, low, close, volume, amount, adj_factor, turn10</code>。</p>
+        <p><strong>日线表后 64 列：</strong><code>1d, 2d, 4d, 8d, 16d, 32d, 64d, 128d</code> 共 8 周期，每周期均含 8 个指标：<code>sk, sd, skxl, sdxl, mk, md, mkxl, mdxl</code>。</p>
+        <p><strong>分钟表（44 列）前 12 列：</strong><code>symbol, code, trading_date, bar_end, slot_seq (1~16), open, high, low, close, volume, amount, adj_factor</code>。</p>
+        <p><strong>分钟表后 32 列：</strong><code>15m, 30m, 60m, 120m</code> 共 4 周期 × 8 指标。</p>
+        <div class="callout callout-warn">
+          <strong>注意单位与视图字段：</strong>个股 <code>volume</code> 单位为<strong>手</strong>（1 手 = 100 股）；<code>v_daily_qfq</code> 与 <code>v_minute_qfq</code> 为了保持窄视图未直接带出 <code>name / sec_type</code>，需要中文名或过滤个股时显式 <code>JOIN security_info</code>。
+        </div>
+      </div>
+    </details>
+
+    <details>
+      <summary>展开查看：incremental_state 状态表字段（15 列）</summary>
+      <div class="details-body">
+        <p style="margin-top:0;">保存每只标的在 12 个周期（<code>15m ~ 128d</code>）下最近最多 <strong>104 个已闭合桶</strong>的前复权最高/最低价 JSON 数组（<code>closed_highs_adj</code>、<code>closed_lows_adj</code>），以及已闭合终值 <code>sk_closed, sd_closed, mk_closed, md_closed</code>、回退 RSV 与当前未闭合桶的累积极值 <code>bar_count, high_adj, low_adj</code>，保障增量更新与一次性全量计算误差为 0。</p>
+      </div>
+    </details>
+  </section>
+
+  <!-- SECTION 4: RULE A & QFQ -->
+  <section id="s4" class="card">
+    <div class="sec-head">
+      <span class="sec-num">4</span>
+      <h2>核心机制：Rule A、前复权与 turn10</h2>
+    </div>
+    <div class="lead">
+      <strong>通俗理解：</strong>传统行情软件在未收盘的大周期里反复迭代 KDJ 会“越跳越飘”；Rule A 规定“没走完的桶永远站在上一个已收盘桶的肩膀上算”，走完那一刻才锁定进历史。
+    </div>
+
+    <h3 style="font-size:15px; color:var(--navy); margin:12px 0 6px;">4.1 12 周期倍增链与闭合规则</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>级别</th><th>覆盖周期（相邻严格 2 倍）</th><th>桶闭合条件</th><th>对应存储表</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>分钟级（4 周期）</strong></td>
+            <td><code>15m</code> → <code>30m</code> → <code>60m</code> → <code>120m</code></td>
+            <td>日内槽位 <code>slot_seq ∈ [1,16]</code>，满足 <code>slot_seq % N == 0</code>（N=1,2,4,8）</td>
+            <td><code>minute_snapshot</code></td>
+          </tr>
+          <tr>
+            <td><strong>日线级（8 周期）</strong></td>
+            <td><code>1d</code> → <code>2d</code> → <code>4d</code> → <code>8d</code> → <code>16d</code> → <code>32d</code> → <code>64d</code> → <code>128d</code></td>
+            <td>上市起连续序号 <code>bar_seq = 0,1,2...</code>，满足 <code>(bar_seq + 1) % N == 0</code></td>
+            <td><code>daily_snapshot</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="font-size:15px; color:var(--navy); margin:14px 0 6px;">4.2 八项指标计算口径（短周期 S + 长周期 M）</h3>
+    <div class="formula-box">
+      <div class="formula-row"><span><strong>窗口极值融合</strong></span><span><code>HHV13/LLV13</code> = 近12已闭合桶 + 当前桶；<code>HHV104/LLV104</code> = 近103已闭合桶 + 当前桶</span></div>
+      <div class="formula-row"><span><strong>短线 SK / SD</strong></span><span><code>SK = 0.5×SK_closed + 0.5×RSV13</code>，<code>SD = 0.5×SD_closed + 0.5×SK</code></span></div>
+      <div class="formula-row"><span><strong>短线斜率</strong></span><span><code>SKXL = SK - SK_closed</code>，<code>SDXL = SD - SD_closed</code></span></div>
+      <div class="formula-row"><span><strong>长线 MK / MD</strong></span><span><code>MK = (15/16)×MK_closed + (1/16)×RSV104</code>，<code>MD = (15/16)×MD_closed + (1/16)×MK</code></span></div>
+      <div class="formula-row"><span><strong>长线斜率</strong></span><span><code>MKXL = (MK - MK_closed) × 8</code>，<code>MDXL = (MD - MD_closed) × 8</code></span></div>
+    </div>
+
+    <h3 style="font-size:15px; color:var(--navy); margin:14px 0 6px;">4.3 动态前复权（QFQ）与 turn10</h3>
+    <ul>
+      <li><strong>历史因子永久锁定</strong>：物理表存原始成交价 + 当日累积复权因子 <code>adj_factor</code>；除权日只按等比公式推进新因子，绝不重写千万级历史行。</li>
+      <li><strong>视图动态换算</strong>：<code>price_qfq = price × adj_factor / latest_adj_factor</code>。</li>
+      <li><strong>10 日累计换手率 <code>turn10</code></strong>：<code>SUM_10(volume_手) × 10000 / liutongguben</code>（单位 %）；若 10 日窗口内任一天停牌无量或存在浮点噪点，统一置 <code>NULL</code> 绝不伪造 0。</li>
+    </ul>
+
+    <div class="callout callout-danger">
+      <strong>避坑红线：</strong>① 严禁直接用物理表 <code>open/high/low/close</code> 跨除权日计算涨跌幅或均线，必须查 <code>v_daily_qfq / v_minute_qfq</code>；② 推演 <code>64d / 128d</code> 盘中指标时，必须读取 <code>incremental_state</code> 或完整历史桶极值，不可仅切近 900 天日线截断 <code>HHV104/LLV104</code>。
+    </div>
+  </section>
+
+  <!-- SECTION 5: OPERATIONS & MAINTENANCE -->
+  <section id="s5" class="card">
+    <div class="sec-head">
+      <span class="sec-num">5</span>
+      <h2>自动更新机制与运维排障速查</h2>
+    </div>
+    <div class="lead">
+      <strong>运行策略：</strong>周一至周五全自动无人值守——盘中每 15 分钟更新分钟线（约 15~25 秒/轮），盘后 15:32 精准收口日线（约 25~38 秒），周五自动做全市场除权与流通股本兜底校准。
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>任务 / 脚本</th><th>触发时机</th><th>更新范围与保护机制</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>A_DB_Intraday_15m_Update</code></td>
+            <td>周一~周五 16 次<br><code>09:46~11:31</code> / <code>13:16~15:01</code></td>
+            <td>仅写 <code>minute_snapshot</code> 与 4 个分钟状态；预留 10 秒缓冲拦截未走完 K 线，<strong>日线完全隔离</strong>。</td>
+          </tr>
+          <tr>
+            <td><code>A_DB_PostMarket_Daily_Update</code></td>
+            <td>周一~周五 <code>15:32</code></td>
+            <td>对齐 15:30 盘后固定价格交易收盘，写完整日线、<code>turn10</code>、除权与流通股本；自动清理 30 天前旧日志。</td>
+          </tr>
+          <tr>
+            <td><code>update_db.bat</code> / <code>update_intraday.bat</code></td>
+            <td>桌面手动双击</td>
+            <td>已统一 UTF-8 与 32 线程，内置跨进程文件锁 <code>logs/update.lock</code> 防止与定时任务冲突。</td>
+          </tr>
+          <tr>
+            <td><code>enable_auto_update.bat</code></td>
+            <td>安装 / 重装任务</td>
+            <td>一键注册以上 2 个 Windows 计划任务（<code>disable_auto_update.bat</code> 一键卸载）。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout callout-ok">
+      <strong>深圳 + 乌鲁木齐双地高可用节点池（已适配 2026-09 新协议）：</strong><code>src/fetcher.py</code> 已内置新版 7709 协议适配，<code>config/tdx_servers.json</code> 已按中国电信骨干路由均衡配置 <strong>44 台</strong>全校验节点（合并内置池共 <strong>48 台全健康热备</strong>：含华南/深圳 18 台 + 西安/成都/北京多线 BGP/郑州/武汉 22 台 + 华东热备 4 台）。每轮仅 0.6s 自动按当前所在地实测延迟择优启用 6 台跨 6 个 /24 网段主站，深圳与乌鲁木齐切换零配置。
+    </div>
+
+    <details open>
+      <summary>常用运维与应急命令速查</summary>
+      <div class="details-body">
+<pre><code># 1. 探测并热更新可用通达信主站（当日志提示可用节点 &lt;= 2 台时执行）
+python scripts/probe_tdx_servers.py --cfg D:\TDX\new_tdx64\connect.cfg --write
+
+# 2. 月度按需同步标的字典（新上市 A 股 / ST与简称变更 / 退市标记）
+python scripts/sync_security_info.py --auto-mark-absent          # 先预览差异
+python scripts/sync_security_info.py --apply --auto-mark-absent  # 确认后落库
+
+# 3. 手动执行盘后补跑与全库深度体检
+python scripts/run_daily_update.py
+python scripts/verify_full_db.py
+
+# 4. 运行全部 41 项单元测试
+pytest tests/ -v</code></pre>
+      </div>
+    </details>
+
+    <details>
+      <summary>常见异常排障指引（锁冲突 / 失败退出码）</summary>
+      <div class="details-body">
+        <ul>
+          <li><strong>DuckDB 写锁冲突</strong>：下游（<code>A_Quant</code> / <code>stock-filter</code>）务必使用 <code>duckdb.connect(path, read_only=True)</code>；更新器内置 5 次 × 2 秒重试，若下游长时间占住写连接，关闭占用进程即可恢复。</li>
+          <li><strong>退出码非 0（如 exit code 2）</strong>：表示本轮全败或单轮失败标的 <code>&gt;= 50</code> 只，请打开当日 <code>logs/update_YYYYMMDD.log</code> 检查是否节点全部失效或断网，修复后重新运行 <code>update_db.bat</code>（绝对幂等，不重复入库）。</li>
+          <li><strong>盘中偶尔漏跑几个 15m 槽位</strong>：无需人工干预，下一次触发会自动按每只标的最后入库的 <code>slot_seq</code> 断点补齐所有缺失槽位。</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+  <!-- SECTION 6: SQL RECIPES -->
+  <section id="s6" class="card">
+    <div class="sec-head">
+      <span class="sec-num">6</span>
+      <h2>量化实战 SQL 速查</h2>
+    </div>
+    <div class="lead">
+      <strong>性能建议：</strong>DuckDB 是列式引擎，查询大表时只 <code>SELECT</code> 需要的列，并加上 <code>symbol IN (...)</code> 或日期范围条件，避免 <code>SELECT *</code> 全表扫描。
+    </div>
+
+    <details open>
+      <summary>SQL 1：一秒核验全库最新日期与健康水位</summary>
+      <div class="details-body">
+<pre><code>SELECT
+  (SELECT COUNT(*) FROM security_info)                    AS total_symbols,
+  (SELECT MAX(trade_date) FROM daily_snapshot)            AS latest_daily_date,
+  (SELECT MAX(bar_end) FROM minute_snapshot)              AS latest_minute_bar,
+  (SELECT COUNT(*) FROM incremental_state)                AS state_rows;</code></pre>
+      </div>
+    </details>
+
+    <details>
+      <summary>SQL 2：查询单只标的前复权日线 + 多周期核心指标</summary>
+      <div class="details-body">
+<pre><code>SELECT
+  symbol, trade_date,
+  ROUND(open_qfq, 2)  AS open_qfq,
+  ROUND(close_qfq, 2) AS close_qfq,
+  ROUND(turn10, 2)    AS turn10_pct,
+  ROUND(sk_1d, 2)  AS sk_1d,  ROUND(sd_1d, 2)  AS sd_1d,
+  ROUND(sk_16d, 2) AS sk_16d, ROUND(sk_64d, 2) AS sk_64d,
+  ROUND(sk_128d, 2) AS sk_128d
+FROM v_daily_qfq
+WHERE symbol = 'SZ000001'
+ORDER BY trade_date DESC
+LIMIT 10;</code></pre>
+      </div>
+    </details>
+
+    <details>
+      <summary>SQL 3：12 周期 KDJ 多头共振筛选（日线 + 15 分钟联动）</summary>
+      <div class="details-body">
+<pre><code>WITH d AS (
+  SELECT symbol, close, turn10, sk_1d, sd_1d, skxl_1d,
+         sk_4d, sd_4d, skxl_4d, sk_16d, sd_16d, skxl_16d
+  FROM daily_snapshot
+  WHERE trade_date = (SELECT MAX(trade_date) FROM daily_snapshot)
+),
+m AS (
+  SELECT symbol, sk_15m, sd_15m, skxl_15m, sk_60m
+  FROM minute_snapshot
+  WHERE bar_end = (SELECT MAX(bar_end) FROM minute_snapshot)
+)
+SELECT s.symbol, s.name, s.board,
+       ROUND(d.close, 2) AS close,
+       ROUND(d.turn10, 2) AS turn10,
+       ROUND(d.sk_1d, 2) AS sk_1d,
+       ROUND(d.skxl_1d, 2) AS skxl_1d,
+       ROUND(m.sk_15m, 2) AS sk_15m
+FROM d
+JOIN m ON d.symbol = m.symbol
+JOIN security_info s ON d.symbol = s.symbol
+WHERE s.sec_type = 'STOCK'
+  AND s.delist_date IS NULL
+  AND d.sk_16d &gt;= d.sd_16d AND d.skxl_16d &gt; 0
+  AND d.sk_4d  &gt;= d.sd_4d  AND d.skxl_4d  &gt; 0
+  AND d.sk_1d  &gt;  d.sd_1d  AND d.skxl_1d  &gt; 1.5
+  AND m.sk_15m &gt;  m.sd_15m AND m.skxl_15m &gt; 0
+ORDER BY d.skxl_1d DESC
+LIMIT 30;</code></pre>
+      </div>
+    </details>
+  </section>
+
+  <footer class="footer">
+    A_DB 数据库技术手册 · 离线单文件版（适配微信内置浏览器 / 手机 / PC）<br>
+    基于 D:\DB\A_DB.duckdb 实库核验生成 · 2026-12-23
+  </footer>
+
+</div>
+</body>
+</html>

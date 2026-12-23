@@ -494,3 +494,164 @@ def test_cross_process_intraday_xdxr_failure_repaired_postmarket_and_friday_audi
     ).fetchone()[0]
     con.close()
     assert pytest.approx(d_adj_f2, 1e-6) == 10.0 / 9.5
+
+
+def test_external_server_config_and_low_pool_warning(tmp_path, monkeypatch, caplog):
+    """验证外部热配置 tdx_servers.json 加载、去重合并及可用节点 <=2 台时的低水位告警。"""
+    import json
+    import logging
+    from src.fetcher import load_external_servers, merge_server_lists
+
+    cfg_file = tmp_path / "tdx_servers.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "servers": [
+                    {"host": "11.22.33.44", "port": 7709, "name": "外部节点1"},
+                    ["11.22.33.44", 7709, "重复应忽略"],
+                    ["11.22.33.55", 7709, "外部节点2"],
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_external_servers(str(cfg_file))
+    assert loaded == [("11.22.33.44", 7709, "外部节点1"), ("11.22.33.55", 7709, "外部节点2")]
+
+    merged = merge_server_lists(loaded, [("11.22.33.55", 7709, "旧名"), ("11.22.33.66", 7709, "内置3")])
+    assert len(merged) == 3
+    assert merged[1][2] == "外部节点2"
+
+    class _MockApiLow:
+        def __init__(self, heartbeat=False):
+            self.ip = None
+            self.client = None
+
+        def connect(self, ip, port, time_out=1.2):
+            self.ip = ip
+            return ip == "11.22.33.44"
+
+        def get_security_bars(self, cat, mkt, code, start, count):
+            return [{"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1}]
+
+        def get_xdxr_info(self, mkt, code):
+            return []
+
+        def get_finance_info(self, mkt, code):
+            return {"liutongguben": 1e8}
+
+        def get_security_quotes(self, pairs):
+            return [{"market": 0, "code": "000001", "last_close": 10.0}]
+
+        def disconnect(self):
+            pass
+
+    monkeypatch.setattr("src.fetcher.TdxHq_API", _MockApiLow)
+    pool = TdxConnectionPool(servers=None, config_path=str(cfg_file))
+    with caplog.at_level(logging.WARNING, logger="fetcher"):
+        res = pool.probe_and_filter_servers(timeout=1.0)
+    assert len(res["active"]) == 1
+    assert any("可用节点数偏低" in rec.message for rec in caplog.records)
+
+
+def test_updater_tracks_failed_symbols_and_empty_quotes_warning(tmp_path, monkeypatch, caplog):
+    """验证单标的异常被计入 failed_symbols / failed_sample，全败返回 FAILED，空预筛触发 WARNING。"""
+    import logging
+
+    db_path = str(tmp_path / "test_fail_obs.duckdb")
+    d0 = datetime.date(2026, 12, 7)
+    d1 = datetime.date(2026, 12, 8)
+    _seed_stock_db(db_path, last_date=d0, last_close=10.0, ltgb=100_000_000.0)
+
+    monkeypatch.setattr("src.fetcher.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+    monkeypatch.setattr("src.updater.get_cn_now", lambda: datetime.datetime(2026, 12, 8, 15, 35, 0))
+
+    fetcher = MagicMock()
+    fetcher.get_latest_market_dates.return_value = (d1, d1, True)
+    fetcher.fetch_quotes_last_close.return_value = {}
+    fetcher.fetch_daily_bars.side_effect = lambda sym, sec_type, offset=15: (
+        (_ for _ in ()).throw(RuntimeError("boom"))
+        if sym == "SZ000001"
+        else [{"datetime": "2026-12-08", "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.2, "vol": 100000, "amount": 1020000}]
+    )
+    fetcher.fetch_minute_bars.return_value = []
+    fetcher.fetch_xdxr_events.return_value = []
+    fetcher.fetch_finance_info.return_value = {"liutongguben": 100_000_000.0}
+
+    with caplog.at_level(logging.WARNING, logger="updater"):
+        res_partial = DailyUpdater(db_path=db_path, fetcher=fetcher, max_workers=2).run_update(allow_intraday=False)
+    assert res_partial["status"] == "SUCCESS"
+    assert res_partial["symbols_updated"] == 2
+    assert res_partial["failed_symbols"] == 1
+    assert res_partial["failed_sample"] == ["SZ000001"]
+    assert any("批量行情快照预筛返回空结果" in rec.message for rec in caplog.records)
+    assert any("标的处理失败" in rec.message for rec in caplog.records)
+
+    # 全败场景应返回 FAILED (只剩 SZ000001 未更新到 d1)
+    fetcher_all_fail = MagicMock()
+    fetcher_all_fail.get_latest_market_dates.return_value = (d1, d1, True)
+    fetcher_all_fail.fetch_quotes_last_close.return_value = {"SZ000001": 10.0}
+    fetcher_all_fail.fetch_daily_bars.side_effect = RuntimeError("total_down")
+    fetcher_all_fail.fetch_minute_bars.return_value = []
+    res_fail = DailyUpdater(db_path=db_path, fetcher=fetcher_all_fail, max_workers=2).run_update(allow_intraday=False)
+    assert res_fail["status"] == "FAILED"
+    assert res_fail["failed_symbols"] == 1
+
+
+def test_cleanup_old_logs_and_sync_helpers(tmp_path):
+    """验证日志自动轮转及标的字典分类/简称清洗辅助函数。"""
+    from scripts.run_daily_update import cleanup_old_logs
+    from scripts.sync_security_info import classify_a_share, normalize_stock_name
+
+    old_date = (datetime.date.today() - datetime.timedelta(days=45)).strftime("%Y%m%d")
+    new_date = datetime.date.today().strftime("%Y%m%d")
+    old_file = tmp_path / f"update_{old_date}.log"
+    new_file = tmp_path / f"update_{new_date}.log"
+    other_file = tmp_path / "keep_me.log"
+    old_file.write_text("old", encoding="utf-8")
+    new_file.write_text("new", encoding="utf-8")
+    other_file.write_text("other", encoding="utf-8")
+
+    removed = cleanup_old_logs(str(tmp_path), keep_days=30)
+    assert removed == 1
+    assert not old_file.exists()
+    assert new_file.exists()
+    assert other_file.exists()
+
+    assert classify_a_share(1, "600000") == ("SH600000", "SSE", "MAIN")
+    assert classify_a_share(1, "688001") == ("SH688001", "SSE", "STAR")
+    assert classify_a_share(0, "302132") == ("SZ302132", "SZSE", "CHINEXT")
+    assert classify_a_share(0, "000001") == ("SZ000001", "SZSE", "MAIN")
+    assert classify_a_share(0, "399001") is None
+    assert classify_a_share(1, "880301") is None
+    assert normalize_stock_name("XD上港集") == "上港集"
+    assert normalize_stock_name("*ST联创") == "*ST联创"
+
+
+def test_tdx_protocol_2026_patch_packets():
+    """验证 2026-09 通达信新协议补丁正确更新 SetupCmd3 与 K 线版本标识 0x01007B18。"""
+    import struct
+    from pytdx.parser import get_index_bars, get_security_bars, setup_commands
+    from src.fetcher import TDX_PROTOCOL_2026_SETUP3_HEX, TDX_PROTOCOL_2026_VERSION_FLAG, apply_tdx_protocol_2026_patch
+
+    apply_tdx_protocol_2026_patch()
+
+    s3 = setup_commands.SetupCmd3(None)
+    s3.setup()
+    assert bytes(s3.send_pkg) == bytes.fromhex(TDX_PROTOCOL_2026_SETUP3_HEX)
+    assert len(s3.send_pkg) == 42
+
+    for cls in (get_security_bars.GetSecurityBarsCmd, get_index_bars.GetIndexBarsCmd):
+        cmd = cls(None)
+        cmd.setParams(4, 0, "000001", 0, 5)
+        unpacked = struct.unpack("<HIHHHH6sHHHHIIH", cmd.send_pkg)
+        assert unpacked[0] == 0x10C
+        assert unpacked[1] == TDX_PROTOCOL_2026_VERSION_FLAG
+        assert unpacked[5] == 0
+        assert unpacked[6] == b"000001"
+        assert unpacked[7] == 4
+        assert unpacked[10] == 5
+
+

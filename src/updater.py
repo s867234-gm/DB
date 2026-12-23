@@ -331,10 +331,16 @@ class DailyUpdater:
         minute_states = {p: states_dict.get(p, PeriodState.initial(sym, p)) for p in MINUTE_PERIOD_NAMES}
 
         # 按实际工作日跨度动态收敛拉取窗口，大幅减少冗余 K 线传输与解析
-        bdays_d = _count_weekdays_between(last_d, daily_target_date, default_days=20)
-        daily_offset = min(max(bdays_d + 4, 8), 800)
+        # 新上市标的 (last_d / last_m 为 None) 拉满单次上限 800 根，避免截断上市初期 K 线
+        if last_d is None:
+            daily_offset = 800
+        else:
+            bdays_d = _count_weekdays_between(last_d, daily_target_date, default_days=20)
+            daily_offset = min(max(bdays_d + 4, 8), 800)
 
-        if last_m is not None and last_m == target_date:
+        if last_m is None:
+            minute_offset = 800
+        elif last_m == target_date:
             minute_offset = min(max(16 - last_m_slot + 2, 4), 16)
         else:
             bdays_m = _count_weekdays_between(last_m, target_date, default_days=10)
@@ -981,6 +987,10 @@ class DailyUpdater:
                 if isinstance(raw_quotes, dict):
                     quote_last_close_map = raw_quotes
                     quote_prescreen_active = True
+                    if not raw_quotes:
+                        logger.warning(
+                            f"批量行情快照预筛返回空结果 (候选 {len(quote_candidates)} 只)，本轮将回退逐股拉取除权接口"
+                        )
         t_quote_prescreen = round(time.perf_counter() - t_quote_start, 2)
 
         for t in tasks:
@@ -1009,6 +1019,7 @@ class DailyUpdater:
         xdxr_skipped_cnt = 0
         xdxr_reused_cnt = 0
         finance_skipped_cnt = 0
+        failed_symbols_list: List[str] = []
         write_seconds_acc = 0.0
 
         t_compute_start = time.perf_counter()
@@ -1043,6 +1054,7 @@ class DailyUpdater:
                             finance_skipped_cnt += 1
                 except Exception as e:
                     t = futures[fut]
+                    failed_symbols_list.append(t["symbol"])
                     logger.error(f"{t['symbol']} 处理异常: {e}")
 
                 if batch_size > 0 and completed_tasks % batch_size == 0:
@@ -1081,8 +1093,15 @@ class DailyUpdater:
 
         t_write = round(write_seconds_acc, 2)
         elapsed = round(time.perf_counter() - total_start, 2)
+        failed_cnt = len(failed_symbols_list)
+        failed_sample = failed_symbols_list[:10]
+        if failed_cnt > 0:
+            logger.warning(
+                f"本轮存在 {failed_cnt} 只标的处理失败 (样本: {', '.join(failed_sample)})"
+            )
+        run_status = "FAILED" if (updated_symbols == 0 and failed_cnt > 0) else "SUCCESS"
         logger.info(
-            f"=== 增量更新完成! 标的数={updated_symbols}, 日线={total_d_rows:,}, 分钟线={total_m_rows:,}, 总耗时={elapsed}s ==="
+            f"=== 增量更新完成! 状态={run_status}, 标的数={updated_symbols}, 失败数={failed_cnt}, 日线={total_d_rows:,}, 分钟线={total_m_rows:,}, 总耗时={elapsed}s ==="
         )
         logger.info(
             f"阶段耗时拆解: 预检={t_prescan:.2f}s | 计划与状态读取={t_plan_state:.2f}s | 行情预筛={t_quote_prescreen:.2f}s | "
@@ -1091,9 +1110,11 @@ class DailyUpdater:
         )
 
         return {
-            "status": "SUCCESS",
+            "status": run_status,
             "target_date": minute_target_date,
             "symbols_updated": updated_symbols,
+            "failed_symbols": failed_cnt,
+            "failed_sample": failed_sample,
             "daily_rows_added": total_d_rows,
             "minute_rows_added": total_m_rows,
             "elapsed_seconds": elapsed,

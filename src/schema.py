@@ -135,9 +135,8 @@ CREATE TABLE IF NOT EXISTS incremental_state (
     PRIMARY KEY (symbol, period)
 );
 
--- 常用辅助索引
+-- 常用辅助索引 (corporate_action 主键已包含 (symbol, event_date) 前缀，无需冗余前缀索引)
 CREATE INDEX IF NOT EXISTS idx_security_code ON security_info (code);
-CREATE INDEX IF NOT EXISTS idx_corp_action_sym ON corporate_action (symbol, event_date);
 """
 
 VIEWS_DDL = """

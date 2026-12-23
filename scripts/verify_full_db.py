@@ -115,7 +115,7 @@ def verify_database(db_path: str = DEFAULT_DB_PATH):
     print(f"分钟快照 (minute_snapshot): {m_stat[0]:,} 行 | 覆盖标的: {m_stat[1]:,} | 时间: {m_stat[2]} ~ {m_stat[3]} | <2024-10-01 残留行: {m_stat[4]}")
     assert m_stat[4] == 0, f"Error: Found {m_stat[4]} minute rows prior to 2024-10-01!"
 
-    # 4. incremental_state 统计
+    # 4. incremental_state 与 corporate_action 统计
     inc_stat = conn.execute("""
         SELECT 
             count(*) as total_rows,
@@ -128,6 +128,27 @@ def verify_database(db_path: str = DEFAULT_DB_PATH):
     }
     print(f"增量状态 (incremental_state): {inc_stat[0]:,} 行 (每标的 12 周期状态, 覆盖标的: {inc_stat[1]:,})")
     assert inc_stat[0] == total_sec * 12, f"Error: Expected {total_sec * 12} incremental state rows, got {inc_stat[0]}!"
+
+    ca_stat = conn.execute("""
+        SELECT count(*), count(DISTINCT symbol), min(event_date), max(event_date)
+        FROM corporate_action
+    """).fetchone()
+    report_data['corporate_action_stats'] = {
+        'total_rows': ca_stat[0],
+        'symbol_count': ca_stat[1],
+        'min_date': str(ca_stat[2]),
+        'max_date': str(ca_stat[3]),
+    }
+    print(f"除权事件 (corporate_action): {ca_stat[0]:,} 行 | 覆盖标的: {ca_stat[1]:,} | 日期: {ca_stat[2]} ~ {ca_stat[3]}")
+
+    ohlc_bad_d = conn.execute(
+        "SELECT count(*) FROM daily_snapshot WHERE open <= 0 OR high <= 0 OR low <= 0 OR close <= 0 OR high < low"
+    ).fetchone()[0]
+    ohlc_bad_m = conn.execute(
+        "SELECT count(*) FROM minute_snapshot WHERE open <= 0 OR high <= 0 OR low <= 0 OR close <= 0 OR high < low"
+    ).fetchone()[0]
+    print(f"OHLC 合法性校验: 日线异常 {ohlc_bad_d} | 分钟线异常 {ohlc_bad_m}")
+    assert ohlc_bad_d == 0 and ohlc_bad_m == 0, f"Error: Found invalid OHLC rows (daily={ohlc_bad_d}, minute={ohlc_bad_m})!"
 
     # 5. 核心样本标的真实前复权视图查询验证 (2024-10-08 与 2026-10-30)
     samples_verification = {}
@@ -195,13 +216,14 @@ def generate_full_build_report(data: dict):
     d_s = data['daily_stats']
     m_s = data['minute_stats']
     i_s = data['incremental_stats']
+    ca_s = data['corporate_action_stats']
 
     md.append("| 物理表名 | 总记录行数 | 标的覆盖数 | 时间区间跨度 | 数据完整性 / 异常值检测 |")
     md.append("| :--- | :--- | :--- | :--- | :--- |")
     md.append(f"| **`daily_snapshot`** | **{d_s['total_rows']:,}** 行 | {d_s['symbol_count']:,} 只 | `{d_s['min_date']}` ~ `{d_s['max_date']}` | **0 NULL / 0 NaN / turn10 0 异常** (全量闭环) |")
     md.append(f"| **`minute_snapshot`** | **{m_s['total_rows']:,}** 行 | {m_s['symbol_count']:,} 只 | `{m_s['min_bar_end']}` ~ `{m_s['max_bar_end']}` | **0 NULL / 0 残留早于2024-10-01数据** |")
-    md.append(f"| **`incremental_state`** | **{i_s['total_rows']:,}** 行 | {i_s['symbol_count']:,} 只 | 覆盖全市场 12 个完整周期 | **恰好等于 5,335 × 12 = 64,020 行** |")
-    md.append(f"| **`corporate_action`** | **179,285** 行 | 5,228 只 | 1990-03-01 ~ 2026-11-06 | 原始事件追溯链完整 |\n")
+    md.append(f"| **`incremental_state`** | **{i_s['total_rows']:,}** 行 | {i_s['symbol_count']:,} 只 | 覆盖全市场 12 个完整周期 | **恰好等于 {data['total_sec']:,} × 12 = {i_s['total_rows']:,} 行** |")
+    md.append(f"| **`corporate_action`** | **{ca_s['total_rows']:,}** 行 | {ca_s['symbol_count']:,} 只 | `{ca_s['min_date']}` ~ `{ca_s['max_date']}` | 原始事件追溯链完整 |\n")
 
     md.append("\n---\n## 三、核心标的真实前复权视图查询验证 (`v_daily_qfq` & `v_minute_qfq`)\n")
     md.append("以下数据直接通过 `SELECT * FROM v_daily_qfq / v_minute_qfq` 真实查询输出，绝对无错列：\n")
@@ -232,7 +254,13 @@ def generate_full_build_report(data: dict):
     md.append(f"3. **数据库文件紧凑高性能**：全市场历史日线与分钟线全周期指标物化后，总库大小仅 **{data['db_size_gb']:.2f} GB**，单机即可实现毫秒级即席 OLAP 查询！")
     md.append("4. **增量状态持久化就绪**：64,020 条增量状态就绪，支撑后续日常毫秒级增量更新。\n")
 
-    with open("D:/DB/docs/phase3_full_build_report.md", "w", encoding="utf-8") as f:
+    report_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "docs",
+        "phase3_full_build_report.md",
+    )
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(md))
 
 
